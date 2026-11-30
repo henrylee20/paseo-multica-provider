@@ -146,6 +146,14 @@ Paseo `0.16.0+` 的讨论输入框注册 `multica-mention` 选择器（「提及
 
 原生 **Stop** 与关闭运行中 tab 触发 `session.interrupt`：固定操作开始时归属该讨论的活跃 Run 集合并逐项调用取消接口，不扩大到其他 tab 或随后新发现的 Run；跨 Thread 的同一 Run 只能整体取消，取消与完成竞态保留服务端实际终态。集合全部确认终结后完成捕获的原生 turn，若期间已有后来 Run 仍在活动则立即以新 UUID 开启下一周期；任一项取消失败直接返回 `request.failed`，由用户再次点击 Stop（[ADR 0004](./adr/0004-native-interrupt-stops-remote-run.md)）。整工作区归档、筛选退出、客户端断开与单纯 `session.close` 不取消远端 Run；插件卸载清理等待已接收的 Stop 请求完成。
 
+### 重试运行
+
+- **卡片与位置**：每个 `failed` / `cancelled` Run 在 `ownerRootId` 所属讨论的父时间线显示 `run-retry` 版本 1 卡片，不限最新一次，成功后不隐藏；与 Run 位置标记同需 `session.subsession`。稳定 ID 为 `multica:run-retry:<runId>`；首次投影已终态时紧随标记，之后才终结时在变为可重试终态时追加。合法 `completedAt` 用作时间戳；重开讨论以同 ID 原位替换，不新增持久化投影标记。
+- **二步确认与提示**：「重试运行 → 确认重试」，确认文案为「此操作会在 Multica 触发新的执行，并取消该智能体在此任务中尚未开始的排队 Run。确认继续？」；可取消，提交中按钮禁用。成功显示「已提交重试，新的 Run 将出现在本讨论中。」且仍可再次确认重试；失败以危险色 alert 显示。确认、提交与结果状态只保存在组件内存。
+- **准入守卫**：`run.retry` 仅接受 `confirmed: true`，连接必须为当前身份且无待清理 profile；本地必须存在源 Run、已固定 `ownerRootId`、状态为 `failed` / `cancelled`、所属讨论存在且未归档／人工隐藏／被 `DiscussionLifecycle` 持有。解析原 Multica 工作区后再次复核本地状态，请求前后均 `assertCurrent`，不修改源 Run 状态。
+- **单次请求与失败分类**：每次确认仅发 1 次 `POST /api/issues/{id}/rerun`（`{task_id: 源 Run ID}`），10 秒超时、禁止重定向，使用当前连接的 Bearer 与 `X-Workspace-Slug`；同一源 Run 在进程内防并发，不自动重试。网络／超时／在途身份撤销或 `5xx` 提示「重试结果未确认…请先在 Multica 核对是否已出现新的 Run，再决定是否重试。」；`403` 且 `reason_code = invocation_not_allowed` 显示「未重试：你没有该智能体的使用权限。」；其他 `4xx` 以 HTTP 状态提示服务端拒绝重试并请到 Multica 核对，不回显响应正文。
+- **成功与刷新**：成功返回新 Run ID（无法解析时为 `null`，不因此报错），触发 `sync.reconcile()` 串行同步；刷新失败不影响 RPC 成功，工作区事件与后台轮询继续兜底。新 Run 沿用源 Run 的智能体与触发／合并评论，按 [ADR 0003](./adr/0003-unique-run-display-ownership.md) 落回同一讨论，不另存重试记录或新旧 Run 映射（[ADR 0014](./adr/0014-retry-run-from-discussion.md)）。[源 Run 继承](https://github.com/multica-ai/multica/blob/33215cec572fd2a9859c702311dfb23b80bc8be5/server/internal/service/task.go#L6228-L6420)。
+
 ## 同步、缓存与恢复
 
 客户端贡献加载后立即并每 10 秒调用幂等 `sync.bootstrap`（跨 daemon 重连自愈；每次校验 owning daemon 的 `serverId` 并确保唯一定时器已启动，仅在本进程首轮同步尚未开始（`idle`）、存在待完成的 profile 清理或强制时触发同步，不阻塞等待整轮同步）。失败或部分失败后的重试遵循后台轮询间隔与 WebSocket 事件，后续 bootstrap 不因 `unavailable` 立即重跑。daemon 收到 Multica 工作区 WebSocket 的实体或任务生命周期事件（含 `auth_ack`）后，以默认 500 毫秒窗口合并并仅核对受影响的已启用工作区；忽略 `task:message`、`task:usage`、`task:progress`，执行明细仍独立补读。同步期间到达的事件在当前轮结算后再等待合并窗口；局部核对保留其他工作区的 WebSocket 与失败记录，连接身份变化或仍有停用清理时回退全量。定时轮询、首次引导、规则或 profile 变更、评论投递对账与数据重建恢复仍执行全量核对。设置页「后台轮询间隔」允许 10、15、30、60、120、300、600 秒，默认 15 秒；客户端与服务端共享合法取值。设置文档仍为版本 1，旧文档缺少 `syncIntervalSeconds` 时默认补齐 15 秒。仅修改间隔时按新值重建已启动的唯一定时器，不立即触发同步、不打断在途轮次或评论投递、不递增规则版本、不清理 profile 数据或断开 WebSocket；切换 profile 保存完整设置以保留间隔。初始设置读取只初始化间隔并记录 profile，不触发连接失效或规则变更；后续仅在 profile 改变时执行原有连接失效与清理路径。profile 与间隔保存的宿主错误仅显示在最近一次保存的对应控件。
@@ -185,7 +193,7 @@ Paseo `0.16.0+` 的讨论输入框注册 `multica-mention` 选择器（「提及
 
 ## 客户端入口与工程验证
 
-客户端注册五类公开扩展点：设置页 `multica`、侧边栏顶部快捷入口 `multica`（点击直接打开设置页）、`0.16.0+` 输入框 `multica-mention` 选择器、支持 `explorer` 与 `workspace` 两个位置的工作区面板（附件预览 `attachment-preview`、讨论列表 `discussion-list`），以及 6 个时间线 renderer（`task-description`、`thread`、`comment-divider`、`comment-event`、`askuser`、`comment-delivery`）。manifest 声明 `requirements.paseo = ">=0.15.3"`。
+客户端注册五类公开扩展点：设置页 `multica`、侧边栏顶部快捷入口 `multica`（点击直接打开设置页）、`0.16.0+` 输入框 `multica-mention` 选择器、支持 `explorer` 与 `workspace` 两个位置的工作区面板（附件预览 `attachment-preview`、讨论列表 `discussion-list`），以及 7 个时间线 renderer（`task-description`、`thread`、`comment-divider`、`comment-event`、`askuser`、`run-retry`、`comment-delivery`）。manifest 声明 `requirements.paseo = ">=0.15.3"`。
 
 自动化测试通过临时 CLI 配置、可控时钟、隔离 HTTP/WebSocket 与编译后 bundle，在公开贡献、provider、RPC 与 renderer 边界验证行为；静态源码核查与隔离测试不替代真实 Paseo 宿主和真实 Multica 服务的端到端验收。
 
@@ -193,4 +201,5 @@ Paseo `0.16.0+` 的讨论输入框注册 `multica-mention` 选择器（「提及
 
 - **评论投递与草稿恢复**：不持久化待发送评论原文、不查询 7 天幂等回执、不提供「待核实」状态或显式风险重发入口。单次发送仅在当次进程内以相同 `Idempotency-Key` 最多尝试 3 次；失败后不跨重启恢复草稿，不能由请求失败推断远端一定未保存，用户手动重发可能产生重复评论或执行。
 - **停止与物理进程清理**：不持久化停止失败记录、不追踪远端进程清理四态、不提供跨 tab 单 Run 重试面板，也不设置拦截在途评论/回答的 Stop epoch 栅栏；HTTP 取消成功不证明远端进程已物理退出，点击 Stop 前已发出的输入不会自动撤回。
+- **重试运行**：不提供 `fresh`、自动重试、持久化重试记录或待核实状态；结果不确定时由用户先在 Multica 核对，再决定是否再次确认（[ADR 0014](./adr/0014-retry-run-from-discussion.md)）。
 - **历史快照与失权区分**：不提供独立管理页、历史连接列表、复制提及引用兜底或独立只读快照浏览器；任务从完整筛选列表消失时不额外发起失权二次取证，统一按 `filter_exit` 本地归档并依赖宿主原生归档历史与已有缓存阅读，写入遇到 `403`/`404` 直接透传远端错误。
