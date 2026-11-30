@@ -239,8 +239,8 @@ it("lists only cached visible Threads by activity and title, with ownership flag
     const saved = connectionState(state, "cached-account");
     saved.issues.issue = issueSchema.parse({ remoteWorkspaceId: "remote", workspaceId: "native", cwd: home, title: "Task", description: "Goal",
       overview: { identifier: "PRD-1" }, mainAgentId: "main-agent", manualHidden: { workspace: false, discussions: ["main", "hidden", "not-mapped"] },
-      threads: { main: { title: "主讨论" }, hidden: { title: "Hidden", agentId: "hidden-agent" }, newest: { title: "Z latest", agentId: "newest-agent" },
-        beta: { title: "Beta", agentId: "beta-agent" }, alpha: { title: "Alpha", agentId: "alpha-agent" }, missingB: { title: "Delta" }, missingA: { title: "Charlie" },
+      threads: { main: { title: "主讨论" }, hidden: { title: "Hidden", agentId: "hidden-agent" }, newest: { title: "Z latest", agentId: "newest-agent", commentCount: 12 },
+        beta: { title: "Beta", agentId: "beta-agent" }, alpha: { title: "Alpha", agentId: "alpha-agent" }, missingB: { title: "Delta" }, missingA: { title: "Charlie", commentCount: 0 },
         ...Object.fromEntries(statuses.map(status => [status, { title: `Run ${status}` }])),
       },
       commentRoots: { first: "newest", last: "newest", beta: "beta", alpha: "alpha", hidden: "hidden", invalid: "missingB", main: "main" },
@@ -265,10 +265,12 @@ it("lists only cached visible Threads by activity and title, with ownership flag
     const result = await server.rpc(discussionList, { workspaceId: "native" }, {} as PaseoApi);
     expect(result).toMatchObject({ identifier: "PRD-1", hiddenCount: 2 });
     expect(result!.threads.slice(0, 5).map(thread => thread.rootId)).toEqual(["newest", "alpha", "beta", "missingA", "missingB"]);
-    expect(result!.threads[0]).toMatchObject({ agentId: "newest-agent", lastActivityAt: "2026-11-24T10:00:00.100000002Z", running: true, pendingAskuser: false });
+    expect(result!.threads[0]).toMatchObject({ agentId: "newest-agent", lastActivityAt: "2026-11-24T10:00:00.100000002Z", commentCount: 12, running: true, pendingAskuser: false });
     expect(result!.threads.find(thread => thread.rootId === "alpha")).toMatchObject({ running: false, pendingAskuser: false });
     expect(result!.threads.find(thread => thread.rootId === "beta")).toMatchObject({ running: false, pendingAskuser: true });
     expect(result!.threads.find(thread => thread.rootId === "missingA")?.agentId).toBeUndefined();
+    expect(result!.threads.find(thread => thread.rootId === "missingA")?.commentCount).toBe(0);
+    expect(result!.threads.find(thread => thread.rootId === "beta")).not.toHaveProperty("commentCount");
     expect(result!.threads.find(thread => thread.rootId === "missingB")?.lastActivityAt).toBeUndefined();
     expect(result!.threads.some(thread => ["main", "hidden"].includes(thread.rootId))).toBe(false);
     for (const status of statuses) expect(result!.threads.find(thread => thread.rootId === status)?.running).toBe(!["completed", "failed", "cancelled"].includes(status));
@@ -278,6 +280,49 @@ it("lists only cached visible Threads by activity and title, with ownership flag
     expect((await stat(join(directory, "state.json"))).ino).toBe(before.ino);
     expect(await readFile(join(directory, "state.json"), "utf8")).toBe(contents);
   } finally { remote.mockRestore(); }
+});
+
+it("counts root and descendant comments across complete discovery pages, excluding deleted, system, non-comment and unresolved records", async () => {
+  const f = await fixture([], false);
+  const workspaceId = f.native.agents[0].workspaceId;
+  expect((await f.server.rpc(discussionList, { workspaceId }, f.paseo))!.threads).toMatchObject([{ rootId: "root", commentCount: 3 }]);
+  f.discoveryPages([
+    [f.comments[2], comment("confirmation", "grandchild", "确认结果"),
+      Object.assign(comment("deleted", "root", "Deleted"), { deleted_at: stamp }),
+      comment("system-reply", "root", "System", "system", "system"),
+      ...["system", "status_change", "progress_update"].map(type => ({ ...comment(type, "root", "Event"), type })),
+      comment("orphan", "missing-parent", "Unknown ancestry"), comment("new-child", "new-root", "New reply")],
+    [f.comments[0], f.comments[1], comment("new-root", null, "New discussion"), comment("system-root", null, "System", "system", "system")],
+  ]);
+  expect(await resync(f.server, f.paseo, "remote-workspace")).toMatchObject({ status: "ready" });
+  const result = await f.server.rpc(discussionList, { workspaceId }, f.paseo);
+  expect(result!.threads).toHaveLength(2);
+  expect(result!.threads.find(thread => thread.rootId === "root")?.commentCount).toBe(4);
+  expect(result!.threads.find(thread => thread.rootId === "new-root")?.commentCount).toBe(2);
+  const saved = await new StateStore(join(f.home, "multica-provider")).read();
+  const issue = saved.connections[f.native.agents[0].labels["multica.connection"]].issues.issue;
+  expect(issue.threads.root.commentCount).toBe(4);
+  expect(issue.threads["new-root"].commentCount).toBe(2);
+  expect(issue.mainHistory).not.toHaveProperty("commentCount");
+  expect(issue.unresolvedCommentIds).toEqual(["orphan"]);
+  expect(f.requests.some(request => request.url.includes("before_id=1"))).toBe(true);
+  expect(f.requests.some(request => request.url.includes("thread="))).toBe(false);
+});
+
+it("reduces cached comment counts after hard deletions and sets a vanished Thread to zero without relying on observed history", async () => {
+  const f = await fixture([], false);
+  const workspaceId = f.native.agents[0].workspaceId;
+  f.comments.splice(2, 1);
+  expect(await resync(f.server, f.paseo, "remote-workspace")).toMatchObject({ status: "ready" });
+  expect((await f.server.rpc(discussionList, { workspaceId }, f.paseo))!.threads).toMatchObject([{ rootId: "root", commentCount: 2 }]);
+  f.comments.splice(0);
+  expect(await resync(f.server, f.paseo, "remote-workspace")).toMatchObject({ status: "ready" });
+  expect((await f.server.rpc(discussionList, { workspaceId }, f.paseo))!.threads).toMatchObject([{ rootId: "root", commentCount: 0 }]);
+  const saved = await new StateStore(join(f.home, "multica-provider")).read();
+  const issue = saved.connections[f.native.agents[0].labels["multica.connection"]].issues.issue;
+  expect(issue.commentRoots).toEqual({ root: "root", child: "root", grandchild: "root" });
+  expect(issue.threads.root).toMatchObject({ commentCount: 0, historyLoaded: false, observed: {} });
+  expect(f.requests.some(request => request.url.includes("thread="))).toBe(false);
 });
 
 it.each(["empty", "cached"])("restores cached Run children live after persisted %s comment history", async cache => {

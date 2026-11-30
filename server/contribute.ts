@@ -172,6 +172,7 @@ export function createServerContribution(dependencies: Partial<ServerDependencie
       const hidden = new Set(issue.manualHidden.discussions);
       const threads = Object.entries(issue.threads).filter(([rootId]) => rootId !== "main" && !hidden.has(rootId)).map(([rootId, thread]) => ({
         rootId, title: thread.title, agentId: thread.agentId, lastActivityAt: activity.get(rootId)?.value,
+        ...(thread.commentCount !== undefined ? { commentCount: thread.commentCount } : {}),
         running: Object.values(issue.runs).some(run => run.ownerRootId === rootId && isActiveRun(run.status)),
         pendingAskuser: Object.values(issue.askuserCards ?? {}).some(card => card.rootId === rootId && card.status === "pending" && !card.deleted),
       })).sort((a, b) => {

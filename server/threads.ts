@@ -47,6 +47,15 @@ function rootsOf(comments: Map<string, Comment>): Map<string, string | undefined
   }
   return roots;
 }
+function commentCountsByRoot(comments: Map<string, Comment>, roots: Map<string, string | undefined>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const comment of comments.values()) {
+    const rootId = roots.get(comment.id);
+    if (!rootId || comment.deleted_at || comment.type !== "comment" || comment.author_type === "system") continue;
+    counts.set(rootId, (counts.get(rootId) ?? 0) + 1);
+  }
+  return counts;
+}
 function body(comment: Comment, apiUrl: string, localIssueId?: string): string {
   const links = (comment.attachments ?? []).map(attachment => {
     const url = attachment.markdown_url ?? attachment.url ?? attachment.download_url;
@@ -139,8 +148,10 @@ export class ThreadSynchronizer {
   async discover(connection: AuthenticatedConnection, workspace: RemoteWorkspace, issueId: string, host: NativeHost) {
     const comments = await this.pages(connection, workspace, issueId, { recent: "100", summary: "true" });
     const roots = rootsOf(comments);
+    const commentCounts = commentCountsByRoot(comments, roots);
     await this.store.update(state => {
       const issue = state.connections[connection.connectionKey].issues[issueId];
+      for (const [rootId, thread] of Object.entries(issue.threads)) thread.commentCount = commentCounts.get(rootId) ?? 0;
       issue.unresolvedCommentIds = [];
       issue.systemRootIds = [...comments.values()].filter(comment => !comment.parent_id && (comment.type !== "comment" || comment.author_type === "system")).map(comment => comment.id);
       for (const comment of comments.values()) {
@@ -177,7 +188,7 @@ export class ThreadSynchronizer {
       await this.store.update(state => {
         const threads = state.connections[connection.connectionKey].issues[issueId].threads;
         const title = root.deleted_at ? "已删除的 Thread" : root.content.slice(0, 100) || "Thread";
-        threads[root.id] ??= { title, historyLoaded: false, rows: [], observed: {} };
+        threads[root.id] ??= { title, commentCount: commentCounts.get(root.id) ?? 0, historyLoaded: false, rows: [], observed: {} };
         threads[root.id].title = title;
       });
       const issue = (await this.store.read()).connections[connection.connectionKey].issues[issueId];

@@ -36,13 +36,13 @@ function DiscussionListBody({ workspaceId, revision, navigation, theme }: Plugin
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, padding: 8 }}>{[result.identifier, `${result.threads.length} 个 Thread`].filter(Boolean).join(" · ")}</Text>
       {!result.threads.length ? <Text style={{ color: theme.colors.foregroundMuted, padding: 8 }}>此任务暂无 Thread。</Text> : null}
       {result.threads.map(thread => {
-        const time = formatEventTime(thread.lastActivityAt);
+        const details = [formatEventTime(thread.lastActivityAt), thread.commentCount === undefined ? undefined : `${thread.commentCount} 条评论`].filter(Boolean).join(" · ");
         const content = <>
           <View style={{ paddingTop: 2 }}><Icon name="MessageSquare" size={14} color={theme.colors.foregroundMuted} /></View>
           <View style={{ flex: 1, gap: 4 }}>
             <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 20 }}>{thread.title}</Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-              {time ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{time}</Text> : null}
+              {details ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{details}</Text> : null}
               {thread.running ? <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                 <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme.colors.statusSuccess }} />
                 <Text style={{ color: theme.colors.statusSuccess, fontSize: 12 }}>执行中</Text>

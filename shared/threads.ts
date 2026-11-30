@@ -11,6 +11,7 @@ export const threadOpen = defineRpc({ name: "thread.open", input: threadAddress,
 export const discussionList = defineRpc({ name: "discussion.list", input: z.object({ workspaceId: z.string() }), output: z.object({
   identifier: z.string().optional(), hiddenCount: z.number().int().nonnegative(),
   threads: z.array(z.object({ rootId: z.string(), title: z.string(), agentId: z.string().optional(), lastActivityAt: z.string().optional(),
+    commentCount: z.number().int().nonnegative().optional(),
     running: z.boolean(), pendingAskuser: z.boolean() })),
 }).nullable() });
 

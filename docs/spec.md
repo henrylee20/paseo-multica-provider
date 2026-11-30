@@ -91,7 +91,7 @@ Paseo `0.16.0+` 的讨论输入框注册 `multica-mention` 选择器（「提及
 
 工作区面板 `discussion-list`（标题「讨论列表」）只列 Thread，不列主讨论或「当前」标记。`discussion.list` RPC 仅按 Paseo 工作区 ID 查找本地缓存，独立于当前 CLI 连接，不请求 Multica、不写状态；未知工作区返回空结果，面板提示「此 Paseo 工作区不是 Multica 任务」。列表显示任务 identifier（若有）及 Thread 数量；人工隐藏的讨论不列出，除 `main` 外的隐藏记录计入底部「另有 N 个已隐藏讨论，可在 Multica 设置页恢复。」。无 Thread 时显示「此任务暂无 Thread。」。
 
-每项包含标题、可选原生 agent ID 与活动时间、执行中和待回答标记。活动时间取 `commentRoots` 归属该 Thread 的评论中最大的 `commentCreatedAt`，按时间倒序排列，有时间的项在前，相同时间或均无时间时按标题排序；显示本地 `MM-DD HH:mm`（非当年带年份）。存在 `ownerRootId` 属于该 Thread 的活跃 Run 时以 statusSuccess 色圆点与「执行中」提示，存在该 Thread 下未删除且 `pending` 的 AskUser 卡片时以 statusWarning 色显示「待回答」。标题最多两行。
+每项包含标题、可选原生 agent ID、活动时间与评论数、执行中和待回答标记。活动时间取 `commentRoots` 归属该 Thread 的评论中最大的 `commentCreatedAt`，按时间倒序排列，有时间的项在前，相同时间或均无时间时按标题排序；显示本地 `MM-DD HH:mm`（非当年带年份）。评论数来自最近一次后台完整评论快照，统计经根评论归属解析确认属于该 Thread 的根评论及全部后代回复，仅计入未删除、`type === "comment"` 且作者非 system 的评论，包含成员、agent 与 AskUser「确认结果」评论；另不计归属无法解析的评论、评论更正／删除记录及 Run 执行过程。活动时间与「N 条评论」在同一行以「 · 」连接，无时间时仅显示评论数，0 显示「0 条评论」；旧数据缺少计数时在下一轮后台同步前不显示评论数。存在 `ownerRootId` 属于该 Thread 的活跃 Run 时以 statusSuccess 色圆点与「执行中」提示，存在该 Thread 下未删除且 `pending` 的 AskUser 卡片时以 statusWarning 色显示「待回答」。标题最多两行。
 
 面板挂载期间每 5 秒轮询本地 RPC，`revision` 变化立即刷新，卸载清理定时器并忽略在途结果。仅有 agent ID 且宿主提供 `navigation` 时，行可调用 `navigation.openAgent({ agentId })` 打开或聚焦讨论。旧宿主缺少 `navigation` 时，列表只读，顶部显示「当前 Paseo 版本不支持从面板打开，请在侧边栏打开对应讨论。」。插件不从时间线直接导航，不读取当前活跃 tab 或实时原生 agent 状态；对已归档 agent 的打开行为尚未核实。
 
