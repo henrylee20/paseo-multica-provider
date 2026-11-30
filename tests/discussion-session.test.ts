@@ -47,6 +47,9 @@ async function fixture(seed: (issue: IssueMapping) => void, registeredHost?: (ag
   const lifecycle = new DiscussionLifecycle(), metadata = new DiscussionMetadata(store);
   const askusers = new AskUsers(store, unavailable, lifecycle);
   const threads = new ThreadSynchronizer(store, unavailable, metadata, askusers, new AttachmentCache(store));
+  // Record the comment refresh a restored session registers instead of reading remotely.
+  const refreshes: Array<typeof address> = [];
+  threads.open = async opened => { refreshes.push(opened); return { status: "ready" }; };
   const runs = new RunSynchronizer(store), runDetails = new RunDetails(store, unavailable);
   const deliveries = new CommentDelivery(store, unavailable, unavailable, lifecycle);
   const stops = new StopCoordinator(store, unavailable, runs), descriptions = new TaskDescriptions(store);
@@ -68,7 +71,7 @@ async function fixture(seed: (issue: IssueMapping) => void, registeredHost?: (ag
   await session.open();
   await store.read();
   return {
-    events, session, runs,
+    events, session, runs, refreshes,
     order: () => events.flatMap(event => event.type === "timeline.item" && event.sessionId === "session" && /^multica:(comment:|run-marker:|askuser:)/.test(event.item.id)
       ? [event.item.id.replace("multica:", "")] : []),
     update: async (change: (issue: IssueMapping) => void) => {
@@ -77,6 +80,12 @@ async function fixture(seed: (issue: IssueMapping) => void, registeredHost?: (ag
     },
   };
 }
+
+it.each([true, false])("registers its own comment refresh after ready only for discussions whose history was loaded: %s", async loaded => {
+  const f = await fixture(issue => { issue.threads.root.historyLoaded = loaded; }, undefined, "skip");
+  await new Promise(resolve => setImmediate(resolve));
+  expect(f.refreshes).toEqual(loaded ? [address] : []);
+});
 
 it("orders mixed missing and invalid Run creation times by ID ahead of dated Runs", async () => {
   const f = await fixture(issue => {
