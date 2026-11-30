@@ -322,6 +322,9 @@ export class DiscussionSession {
     // Never await a listCommands request inside session.open: it waits for
     // this open to finish registering. Direct unit callers retain the fallback.
     setImmediate(() => { if (this.isValid()) void runs.observe(address).catch(() => {}); });
+    // A reload or restart forgets which discussions refresh their comments, and the
+    // client summary row may never mount again. Never-loaded imports stay lazy.
+    if (projectionHistory(latest, address.rootId).historyLoaded) setImmediate(() => { if (this.isValid()) void threads.open(address).catch(() => {}); });
   }
 
   async interrupt(input: Extract<ProviderInput, { type: "session.interrupt" }>) {

@@ -455,19 +455,23 @@ it("defers a newly discovered skip marker until its trigger is confirmed and res
   expect(f.providerEvents.filter(event => event.type === "timeline.item" && event.item.id === "multica:run-marker:new")).toHaveLength(1);
 });
 
-it("does not mistake an old complete cache for proof that a newly discovered trigger is missing", async () => {
+it("resumes comment refresh for a restored Thread after a reload without a client thread.open", async () => {
   const f = await fixture(); await loadDiscussion(f);
-  await f.dispose(); const restarted = f.start(); await f.reconnect();
+  const reads = () => f.requests.filter(request => request.url.includes("thread=root")).length;
+  await f.dispose(); const restarted = f.start();
+  const before = reads();
+  await f.reconnect();
+  // The never-loaded main discussion stays lazy; the restored Thread refreshes itself.
+  await expect.poll(reads).toBe(before + 1);
+  expect(f.requests.some(request => request.url.includes("thread=main"))).toBe(false);
   await resync(restarted.server, f.paseo, "remote-workspace");
   f.comments.push(comment("unread", "root", "Not loaded in this process"));
   f.runs.push({ id: "unread", issue_id: "issue", agent_id: "owned-agent", status: "completed", trigger_comment_id: "unread" });
-  const reads = f.requests.filter(request => request.url.includes("thread=")).length;
   await resync(restarted.server, f.paseo, "remote-workspace");
-  expect(f.requests.filter(request => request.url.includes("thread="))).toHaveLength(reads);
-  expect(f.providerEvents.some(event => event.type === "timeline.item" && event.item.id === "multica:run-marker:unread")).toBe(false);
   const parent = f.native.agents[1];
-  await restarted.server.rpc(threadOpen, JSON.parse(parent.handle.slice(7)).data, f.paseo);
   expect(discussionOrder(f.timelines.get(parent.id)).slice(-3)).toEqual(["divider:unread", "comment:unread", "run-marker:unread"]);
+  expect(f.providerEvents.filter(event => event.type === "timeline.item" && event.item.id === "multica:run-marker:unread")).toHaveLength(1);
+  expect(f.providerEvents).toContainEqual(expect.objectContaining({ type: "session.opened", sessionId: "multica:run:unread", parentSessionId: parent.id }));
 });
 
 it("requires a refresh started after a Run begins waiting before declaring its trigger missing", async () => {

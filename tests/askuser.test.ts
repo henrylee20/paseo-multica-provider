@@ -192,15 +192,13 @@ it("waits for a later discussion refresh before releasing a card whose original 
 
 it("keeps a newly discovered card behind its unread source after restoring an old complete cache", async () => {
   const f = await fixture();
-  await f.dispose(); await f.disconnect(); const restarted = f.start(); await f.open("skip"); await f.sync();
+  // The restored Thread resumes its own comment refresh; no client thread.open follows the restart.
+  await f.dispose(); await f.disconnect(); f.start(); await f.open("skip"); await f.sync();
   f.comments.push({ ...comment("unread", "root", [attachment("unread")]), created_at: "2026-11-24T10:00:01Z" },
     { ...comment("later", "root"), created_at: "2026-11-24T10:00:02Z" }); f.documents.set("unread", card);
-  const reads = f.requests.filter(request => request.path.includes("thread=")).length;
+  // Summary discovery finds the card before this sync's Thread refresh reads its source.
   await f.sync();
-  expect(f.requests.filter(request => request.path.includes("thread="))).toHaveLength(reads);
-  expect(f.cards()).toEqual([]);
   expect(f.events).toContainEqual(expect.objectContaining({ type: "session.permission", request: expect.objectContaining({ id: "multica:askuser:unread:unread" }) }));
-  await restarted.server.rpc(threadOpen, f.address(), f.paseo);
   expect(f.rows.get(f.agents[1].id)!.filter(row => /^multica:(comment:|divider:|askuser:)/.test(row.id)).map(row => row.id.replace("multica:", ""))).toEqual([
     "comment:root", "divider:unread", "comment:unread", "askuser:unread:unread", "divider:later", "comment:later",
   ]);
