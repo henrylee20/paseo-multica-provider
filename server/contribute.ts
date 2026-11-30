@@ -28,6 +28,7 @@ import { CommentDelivery } from "./delivery.js";
 import { deliveryMentions } from "../shared/delivery.js";
 import { attachmentPreview } from "../shared/attachments.js";
 import { previewAttachment } from "./attachments.js";
+import { AttachmentCache } from "./attachment-cache.js";
 import { AskUsers } from "./askuser.js";
 import { AskuserWakeups } from "./askuser-wakeup.js";
 import { RunWakeups } from "./run-wakeup.js";
@@ -117,7 +118,8 @@ export function createServerContribution(dependencies: Partial<ServerDependencie
     server.handle(askuserObserve, input => askusers.observe(input));
     server.handle(askuserRead, input => askusers.read(input));
     const metadata = new DiscussionMetadata(store);
-    const threads = new ThreadSynchronizer(store, connection, metadata, askusers);
+    const cache = new AttachmentCache(store);
+    const threads = new ThreadSynchronizer(store, connection, metadata, askusers, cache);
     const wakeups = new AskuserWakeups(store, askusers, lifecycle, dependencies.now);
     const runWakeups = new RunWakeups(store, lifecycle, dependencies.now);
     server.handle(askuserReopen, async (input, context) => {
@@ -192,6 +194,7 @@ export function createServerContribution(dependencies: Partial<ServerDependencie
         await stops.close();
         await runDetails.reset();
         await threads.reset();
+        await cache.reset();
         await wakeups.reset();
         await runWakeups.reset();
         await askusers.reset();
@@ -227,7 +230,7 @@ export function createServerContribution(dependencies: Partial<ServerDependencie
     // Subscriptions report saves, resets and migrations; read the initial values separately.
     void settings.read().then(state => { if (!settingsObserved) return observeSettings(state); }).catch(() => {});
     const unsubscribeSettings = settings.subscribe(observeSettings);
-    const rebuild = new DataRebuild(store, connection, synchronizer, lifecycle, runDetails, runs);
+    const rebuild = new DataRebuild(store, connection, synchronizer, lifecycle, runDetails, runs, cache);
     server.handle(rebuildPreflight, (input, context) => rebuild.preflight(input.connectionKey, context.paseo));
     server.handle(rebuildStart, (input, context) => rebuild.start(input.connectionKey, context.paseo, input.acknowledgedRunIds));
     server.handle(rebuildStatus, input => rebuild.status(input.connectionKey));
@@ -280,6 +283,7 @@ export function createServerContribution(dependencies: Partial<ServerDependencie
       await metadata.close();
       await stops.close();
       await threads.close();
+      await cache.reset();
       await askusers.close();
       await runDetails.close();
       await runWakeups.reset();

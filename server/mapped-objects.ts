@@ -1,4 +1,4 @@
-import { readdir, rm, rmdir } from "node:fs/promises";
+import { readdir, realpath, rm, rmdir } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { discussionKeys } from "../shared/discussion.js";
 import { providerId } from "./discussion-identity.js";
@@ -10,6 +10,7 @@ import type { ConnectionState } from "./state.js";
 export interface MappedProject { projectId: string; root: string; name: string }
 export interface MappedObjects {
   scope: string;
+  issueDirectories: string[];
   discussions: string[];
   addresses: RunAddress[];
   workspaceIds: Set<string>;
@@ -76,7 +77,8 @@ export async function discoverMappedObjects(host: NativeHost, connections: Reado
     projects.push({ projectId: project.projectId, root: project.projectRootPath, name: cached.name });
   }
   const removableProjects = projects.filter(project => !active.some(workspace => workspace.projectId === project.projectId && !workspaceIds.has(workspace.id))).length;
-  return { scope, discussions: [...discussions], addresses: [...addresses.values()], workspaceIds, projects, removableProjects };
+  const issueDirectories = [...new Set(Object.values(connections).flatMap(conn => Object.values(conn.issues).map(issue => issue.cwd)))];
+  return { scope, issueDirectories, discussions: [...discussions], addresses: [...addresses.values()], workspaceIds, projects, removableProjects };
 }
 
 /** Keep the local resource gate held through reset, including every failure path. */
@@ -99,6 +101,15 @@ export async function teardownMappedObjects(host: NativeHost, lifecycle: Discuss
       else await host.removeProject(project.projectId);
     }
     options.onStage?.("clean");
+    const inside = (root: string, target: string) => { const path = relative(resolve(root), resolve(target)); return !!path && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path); };
+    for (const cwd of found.issueDirectories) {
+      if (!inside(found.scope, cwd)) continue;
+      // A cached cwd may be missing or have been replaced by a symlink outside the scope.
+      const paths = await Promise.all([realpath(found.scope), realpath(cwd)]).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (paths && inside(paths[0], paths[1])) await rm(resolve(cwd, ".multica"), { recursive: true, force: true });
+    }
     await removePlaceholderTree(found.scope, retained.map(project => project.root));
     options.onStage?.("reset");
     await options.reset();

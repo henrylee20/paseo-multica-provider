@@ -20,3 +20,4 @@
 
 - 即使新旧 profile 指向同一服务与账号，切换后仍清空旧数据并从空规则开始；同一 profile 下曾因外部 CLI 换号累积的多个连接也在下次切换 profile 时一并清空（旧版无 `owner` 字段的状态首次加载默认归属当前 profile，升级不误删数据）。
 - 删除讨论采用 `deleteAgent`（先 `hold` 拒绝竞争打开，底层仅触发 `session.close()` 而不发中断，不会取消远端 Run）；移除项目采用 `removeProject`。若某个插件 Project 内存在用户自建工作区，则仅删除插件讨论、归档插件工作区，保留该 Project 与占位目录并在设置页提示；宿主无删除工作区记录接口，已归档工作区记录会残留在 daemon 注册表中。占位目录内用户手动放入的本地文件会随目录一并删除。
+- clean 阶段在清理占位目录前显式删除各任务的 `.multica`（仅限 placeholder scope 内的真实路径），包括保留的 Paseo 项目中的附件本地副本（[ADR 0013](./0013-cache-synced-attachments-in-placeholder.md)）。

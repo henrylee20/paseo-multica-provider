@@ -11,6 +11,7 @@ import { StateStore, connectionState } from "./state.js";
 import type { SidebarSynchronizer } from "./sync.js";
 import { workspaces as readWorkspaces, type RemoteWorkspace } from "./multica-api.js";
 import { discoverMappedObjects, teardownMappedObjects } from "./mapped-objects.js";
+import type { AttachmentCache } from "./attachment-cache.js";
 
 const idle = (): RebuildProgress => ({ status: "idle", stage: "deleting", step: "", completed: 0, total: 0 });
 
@@ -20,7 +21,7 @@ export class DataRebuild {
   private operation?: Promise<void>;
   constructor(private readonly store: StateStore, private readonly connection: () => Promise<AuthenticatedConnection>,
     private readonly sync: SidebarSynchronizer, private readonly lifecycle: DiscussionLifecycle, private readonly details: RunDetails,
-    private readonly runs: RunSynchronizer) {}
+    private readonly runs: RunSynchronizer, private readonly cache: AttachmentCache) {}
   status(connectionKey: string) { return { ...this.progress.get(connectionKey) ?? idle() }; }
   private async current(connectionKey: string) {
     await this.sync.assertNoPurge();
@@ -100,6 +101,7 @@ export class DataRebuild {
           throw new Error(`Run 复核未通过：${summary}。请重新打开重建以重新复核。`);
         }
         await this.details.pause();
+        await this.cache.pause();
         progress.step = "发现插件记录";
         const found = await this.discover(host, connectionKey);
         await teardownMappedObjects(host, this.lifecycle, found, {
@@ -116,7 +118,7 @@ export class DataRebuild {
         progress.stage = "importing"; progress.step = "按筛选规则导入";
         await this.sync.reimport(connectionKey, (completed, total) => { progress.completed = completed; progress.total = total; });
         progress.status = "completed"; progress.message = `重建完成，已导入 ${progress.completed} 个任务。`;
-      } finally { this.details.resume(); }
+      } finally { this.details.resume(); this.cache.resume(); }
     }).catch(error => { progress.status = "failed"; progress.message = `${progress.step}失败：${error instanceof Error ? error.message : String(error)}`; })
       .finally(() => { this.operation = undefined; });
     return { started: true, blockers: [], progress: this.status(connectionKey) };

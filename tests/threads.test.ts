@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -17,12 +18,14 @@ import { FakeServer, resync } from "./support/fake-server.js";
 import { metadataHost } from "./support/metadata-host.js";
 import { readTaskDescription } from "../shared/description.js";
 import { textRevision } from "../server/chunked-text.js";
+import { localAttachment } from "../server/attachment-cache.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose(); });
 const stamp = "2026-11-24T10:00:00Z";
 const comment = (id: string, parent_id: string | null, content: string, author_id = "member-me", author_type = "member") => ({
-  id, parent_id, content, author_id, author_type, source_task_id: undefined as string | null | undefined, issue_id: "issue", type: "comment", created_at: stamp, updated_at: stamp, attachments: [],
+  id, parent_id, content, author_id, author_type, source_task_id: undefined as string | null | undefined, issue_id: "issue", type: "comment", created_at: stamp, updated_at: stamp,
+  attachments: [] as Array<{ id?: string; filename?: string; content_type?: unknown; size_bytes?: unknown; markdown_url?: unknown; issue_id?: unknown; url?: string; download_url?: string }>,
 });
 type Comment = ReturnType<typeof comment>;
 function conversationRows(rows: ProviderTimelineItem[] | undefined) {
@@ -53,11 +56,16 @@ async function fixture(initialRuns: Run[] = [], openOnImport = true, initialMess
   let paginate = false;
   let truncated = false;
   let discoveryPages: Comment[][] | undefined;
+  let beforeDownload: (() => Promise<void>) | undefined;
   const http = createServer(async (request, response) => {
     requests.push({ url: request.url!, method: request.method!, slug: request.headers["x-workspace-slug"] as string });
     response.setHeader("Content-Type", "application/json");
     const url = new URL(request.url!, "http://localhost");
     let body: unknown;
+    if (/^\/api\/attachments\/[^/]+\/download$/.test(url.pathname)) {
+      await beforeDownload?.();
+      response.end("# Cached attachment\n"); return;
+    }
     if (url.pathname === "/api/me") body = { id: identity, name: "Lin" };
     else if (url.pathname === "/api/workspaces") body = [{ id: "remote-workspace", name: "Product", slug: "product" }];
     else if (url.pathname === "/api/issues")
@@ -196,7 +204,7 @@ async function fixture(initialRuns: Run[] = [], openOnImport = true, initialMess
   });
   const paseo = { hosts: { list: async () => ({ self: { serverId: "owning-daemon" } }) } } as unknown as PaseoApi;
   await server!.syncRpc(workspaceEnable, { workspaceId: "remote-workspace", enabled: true }, paseo);
-  return { blockHistory: (handler?: () => Promise<void>) => { beforeHistory = handler; }, blockMessages: (handler?: () => Promise<void>) => { beforeMessages = handler; }, ...started, native, timelines, droppedOriginals, nativeHistory, reconnect, comments, requests, paseo, home, start, connect, eventsReady, signal, runs, messages, providerEvents, failMessages: (value: boolean) => {
+  return { blockDownload: (handler?: () => Promise<void>) => { beforeDownload = handler; }, blockHistory: (handler?: () => Promise<void>) => { beforeHistory = handler; }, blockMessages: (handler?: () => Promise<void>) => { beforeMessages = handler; }, ...started, native, timelines, droppedOriginals, nativeHistory, reconnect, comments, requests, paseo, home, start, connect, eventsReady, signal, runs, messages, providerEvents, failMessages: (value: boolean) => {
     failMessages = value;
   }, identity: async (value: string) => {
     identity = value;
@@ -480,6 +488,87 @@ it("opening a native Thread imports recursive descendants with connected-member 
   await f.server.rpc(threadOpen, address, f.paseo);
   expect(conversationRows(f.timelines.get(thread.id))).toHaveLength(5);
   expect(f.requests.filter(request => request.url.includes("/comments?") && request.url.includes("thread=")).every(request => request.slug === "product")).toBe(true);
+});
+
+it("adds native file links only to first-import assistant comments and keeps remote fallbacks on other rows", async () => {
+  const f = await fixture();
+  const attachment = { id: randomUUID(), filename: "笔记 [#%] (2):12.md", content_type: "text/markdown", size_bytes: 19, issue_id: "issue",
+    markdown_url: "https://multica.example/permanent(2)", url: "https://storage.example/temporary", download_url: "https://storage.example/signed" };
+  f.comments[0].attachments = [attachment];
+  f.comments[1].attachments = [attachment];
+  f.comments[2].attachments = [{ ...attachment, id: randomUUID(), markdown_url: undefined, url: undefined, download_url: undefined }];
+  f.comments.push({ ...comment("status-with-file", "root", "System change", "system", "system"), type: "system", attachments: [attachment] });
+  f.comments.push({ ...comment("unsupported-file", "root", "PDF", "member-other"), attachments: [{ ...attachment, filename: "spec.pdf", content_type: "application/pdf" }] });
+  f.comments.push({ ...comment("invalid-file", "root", "Invalid metadata", "member-other"), attachments: [{ ...attachment, size_bytes: "bad", markdown_url: {}, issue_id: 123 }] });
+  await loadDiscussion(f);
+  const rows = conversationRows(f.timelines.get(f.native.agents[1].id))!;
+  const own = rows.find(row => row.type === "user_message")!;
+  const assistant = rows.find(row => row.type === "assistant_message" && row.messageId === "child")!;
+  const noRemote = rows.find(row => row.type === "assistant_message" && row.messageId === "grandchild")!;
+  const label = "笔记 \\[#%\\] (2):12.md", remote = "https://multica.example/permanent%282%29";
+  expect(own).toMatchObject({ text: `**Root**\n\n[${label}](${remote})` });
+  expect(assistant).toMatchObject({ text: `River: \n\nChild\n\n[${label}](${localAttachment(attachment, "issue")!.href}) · [在 Multica 查看](${remote})` });
+  expect(noRemote).toMatchObject({ text: `Lin Agent: \n\nGrandchild\n\n[${label}](${localAttachment(f.comments[2].attachments[0] as typeof attachment, "issue")!.href})` });
+  expect(rows.find(row => row.type === "plugin" && row.id === "multica:comment:status-with-file")).toMatchObject({ data: { text: `System change\n\n[${label}](${remote})` } });
+  expect(rows.find(row => row.id === "multica:comment:unsupported-file")).toMatchObject({ text: `River: \n\nPDF\n\n[spec.pdf](${remote})` });
+  expect(rows.find(row => row.id === "multica:comment:invalid-file")).toMatchObject({ text: `River: \n\nInvalid metadata\n\n[${label}](https://storage.example/temporary)` });
+  f.comments[1].content = "Edited";
+  await loadDiscussion(f);
+  const correction = f.timelines.get(f.native.agents[1].id)!.find(row => row.type === "plugin" && row.id.startsWith("multica:correction:child:"));
+  expect(correction).toMatchObject({ data: { category: "correction", text: `Edited\n\n[${label}](${remote})` } });
+});
+
+it("does not download during summary discovery, delivers rows before downloads and repairs missing historical and own files on refresh", async () => {
+  const f = await fixture();
+  const own = { id: randomUUID(), filename: "own.txt", content_type: "text/plain", size_bytes: 20 };
+  const other = { ...own, id: randomUUID(), filename: "other.txt" };
+  const deleted = { ...own, id: randomUUID(), filename: "deleted.txt" };
+  f.comments[0].attachments = [own]; f.comments[1].attachments = [other];
+  f.comments.push({ ...comment("deleted-file", "root", "Deleted", "member-other"), attachments: [deleted], deleted_at: stamp } as Comment);
+  const downloads = () => f.requests.filter(request => request.url.startsWith("/api/attachments/"));
+  await resync(f.server, f.paseo, "remote-workspace");
+  expect(downloads()).toEqual([]);
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.blockDownload(() => blocked);
+  try {
+    expect(await loadDiscussion(f)).toEqual({ status: "ready" });
+    expect(f.timelines.get(f.native.agents[1].id)!.some(row => row.id === "multica:comment:child")).toBe(true);
+    await expect.poll(() => downloads().length).toBe(2);
+  } finally { release(); f.blockDownload(); }
+  const target = (attachment: typeof own) => join(f.native.agents[1].cwd, localAttachment(attachment, "issue")!.path);
+  for (const attachment of [own, other]) await expect.poll(() => readFile(target(attachment), "utf8")).toBe("# Cached attachment\n");
+  await rm(target(own)); await rm(target(other));
+  await loadDiscussion(f);
+  for (const attachment of [own, other]) await expect.poll(() => readFile(target(attachment), "utf8")).toBe("# Cached attachment\n");
+  expect(downloads()).toHaveLength(4);
+  expect(downloads().some(request => request.url.includes(deleted.id))).toBe(false);
+});
+
+it("preserves legacy fingerprints and stored remote-only originals after cache metadata appears, including skip restoration", async () => {
+  const f = await fixture(), parent = f.native.agents[1];
+  const legacy = { id: randomUUID(), filename: "old.md", content_type: "text/markdown", url: "https://multica.example/old" };
+  f.comments[1].attachments = [legacy];
+  await loadDiscussion(f);
+  const original = f.timelines.get(parent.id)!.find(row => row.id === "multica:comment:child");
+  expect(original).toMatchObject({ text: "River: \n\nChild\n\n[old.md](https://multica.example/old)" });
+  const file = join(f.home, "multica-provider", "state.json");
+  const snapshot = JSON.parse(await readFile(file, "utf8"));
+  const saved = snapshot.connections[parent.labels["multica.connection"]].issues.issue.threads.root;
+  expect(saved.observed.child.fingerprint).toBe(createHash("sha256").update(JSON.stringify(["Child", "comment", "member-other", "member", [legacy], false])).digest("hex"));
+  const enriched = { ...legacy, size_bytes: 20, markdown_url: "https://multica.example/permanent", issue_id: "issue" };
+  f.comments[1].attachments = [enriched];
+  await loadDiscussion(f);
+  expect(f.timelines.get(parent.id)!.find(row => row.id === "multica:comment:child")).toEqual(original);
+  expect(f.timelines.get(parent.id)!.some(row => row.id.startsWith("multica:correction:child:"))).toBe(false);
+  await expect.poll(() => readFile(join(parent.cwd, localAttachment(enriched, "issue")!.path), "utf8")).toBe("# Cached attachment\n");
+  await f.dispose(); const started = f.start(); await f.reconnect();
+  expect(await loadDiscussion({ ...f, server: started.server })).toEqual({ status: "ready" });
+  expect(f.timelines.get(parent.id)!.filter(row => row.id === "multica:comment:child")).toEqual([original]);
+  const restarted = JSON.parse(await readFile(file, "utf8"));
+  const history = restarted.connections[parent.labels["multica.connection"]].issues.issue.threads.root;
+  expect(history.rows).toEqual(saved.rows);
+  expect(history.observed).toEqual(saved.observed);
 });
 
 
