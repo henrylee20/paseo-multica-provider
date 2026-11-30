@@ -2,7 +2,7 @@ import { rebuildPreflight, rebuildStart } from "../shared/rebuild.js";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, writeFile, readFile, rm, rename } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, rename, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ import { askuserObserve, askuserReopen } from "../shared/askuser.js";
 import { hiddenRestore } from "../shared/hiding.js";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { localAttachment } from "../server/attachment-cache.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose(); });
@@ -40,7 +41,9 @@ async function fixture(options: { askuser?: boolean; empty?: boolean; respectVis
   const posts: Array<{ actor: string; path: string }> = [];
   const runState = { status: "running" };
   const messages: Array<{ task_id: string; issue_id: string; seq: number; type: string; content: string }> = [];
+  const attachments: Array<{ id: string; filename: string; content_type: string; size_bytes: number }> = [];
   let beforeIdentity: (() => Promise<void>) | undefined;
+  let beforeDownload: (() => Promise<void>) | undefined;
   const remote = async () => {
     const http = createServer(async (request, response) => {
       const actor = request.headers.authorization === `Bearer ${credentials[2]}` ? "other" : "me";
@@ -60,8 +63,11 @@ async function fixture(options: { askuser?: boolean; empty?: boolean; respectVis
         body = [{ id: "run", issue_id: "issue", agent_id: "agent", status: runState.status, trigger_comment_id: "root" }];
       else if (url.pathname === "/api/tasks/run/messages") body = messages;
       else if (url.pathname === "/api/issues/issue/comments")
-        body = [{ id: "root", issue_id: "issue", parent_id: null, content: "Original Lin comment", author_id: "me", author_type: "member", type: "comment", created_at: "2026-11-24T10:00:00Z", updated_at: "2026-11-24T10:00:00Z", attachments: options.askuser ? [{ id: "question", filename: "askuser.json", content_type: "application/json", download_url: "/api/attachments/question/download" }] : [] }];
+        body = [{ id: "root", issue_id: "issue", parent_id: null, content: "Original Lin comment", author_id: "me", author_type: "member", type: "comment", created_at: "2026-11-24T10:00:00Z", updated_at: "2026-11-24T10:00:00Z", attachments: options.askuser ? [{ id: "question", filename: "askuser.json", content_type: "application/json", download_url: "/api/attachments/question/download" }] : attachments }];
       else if (url.pathname === "/api/attachments/question/download") body = { version: "1", title: "发布确认", questions: [{ id: "reason", type: "text", title: "理由" }] };
+      else if (/^\/api\/attachments\/[^/]+\/download$/.test(url.pathname)) {
+        response.write("# Cached "); await beforeDownload?.(); response.end("attachment\n"); return;
+      }
       else if (url.pathname === "/api/issues/issue") body = { id: "issue", workspace_id: "workspace" };
       else if (url.pathname === "/api/issues/issue/timeline") body = [];
       else if (url.pathname === "/api/agents") body = [{ id: "agent", name: "Agent" }];
@@ -162,13 +168,14 @@ async function fixture(options: { askuser?: boolean; empty?: boolean; respectVis
         await writeFile(join(home, "state/state.json"), JSON.stringify(state));
       }
       server = new FakeServer(); dispose = start();
-    }, events, projects, workspaces, agents, posts, requests, address, send, login, primary, secondary, connect,
+    }, events, projects, workspaces, agents, posts, requests, attachments, address, send, login, primary, secondary, connect,
     historyReader: () => {
       const server = new FakeServer();
       cleanup.push(createServerContribution({ homeDirectory: home, stateDirectory: join(home, "state"), workingDirectory: home, environment: { PASEO_HOME: home } })(server.context));
       return server;
     },
     blockIdentity: (handler?: () => Promise<void>) => { beforeIdentity = handler; },
+    blockDownload: (handler?: () => Promise<void>) => { beforeDownload = handler; },
     secretAbsent: (value: unknown) => credentials.every(credential => !JSON.stringify(value).includes(credential)),
     persisted: () => readFile(join(home, "state/state.json"), "utf8") };
 }
@@ -585,6 +592,49 @@ it("an archive failure retains ownership and the user Project directory until bo
   expect(JSON.parse(await f.persisted()).owner).toEqual({ profile: "office" });
   expect(await readFile(join(project.cwd, "user-file"), "utf8")).toBe("preserved");
   expect((await f.server.rpc(connectionStatus, {}, f.paseo)).sync.retainedProjects).toEqual([{ name: "Product", cwd: project.cwd }]);
+});
+
+it("profile purge removes private attachments from retained projects, drains downloads and leaves out-of-scope files intact", async () => {
+  const f = await fixture(), original = f.address(), project = f.projects[0];
+  const saved = JSON.parse(await f.persisted()) as LocalState;
+  const issue = saved.connections[original.connectionKey].issues.issue;
+  const privateDirectory = join(issue.cwd, ".multica"), userFile = join(issue.cwd, "user-notes.txt"), projectFile = join(project.cwd, "user-file");
+  const outside = join(f.home, "state/placeholders-other/issue"), outsideFile = join(outside, ".multica", "private.md");
+  await mkdir(privateDirectory, { recursive: true }); await writeFile(join(privateDirectory, "private.md"), "old profile");
+  await writeFile(userFile, "user notes"); await writeFile(projectFile, "user project");
+  await mkdir(join(outside, ".multica"), { recursive: true }); await writeFile(outsideFile, "outside scope");
+  f.workspaces.push({ id: "user-workspace", projectId: project.projectId });
+  await f.restart();
+  await new StateStore(join(f.home, "state")).update(state => {
+    state.connections[original.connectionKey].issues.outside = { ...structuredClone(issue), cwd: outside, workspaceId: "outside-workspace", mainAgentId: undefined, threads: {} };
+  });
+  const attachment = { id: randomUUID(), filename: "in-flight.md", content_type: "text/markdown", size_bytes: 100 };
+  f.attachments.push(attachment);
+  const downloading = pause(), deleting = pause();
+  f.blockDownload(downloading.handler);
+  const remove = f.host.deleteAgent.getMockImplementation()!;
+  f.host.deleteAgent.mockImplementationOnce(async id => { await deleting.handler(); await remove(id); });
+  try {
+    expect(await f.server.rpc(threadOpen, original, f.paseo)).toMatchObject({ status: "ready" });
+    await downloading.waiting;
+    await f.login(1, f.primary.apiUrl, "office");
+    f.server.setSettings(multicaSettings.id, { profile: "office" });
+    await f.server.rpc(syncBootstrap, {}, f.paseo);
+    await deleting.waiting; // drain(), including cache.reset(), has already completed.
+    downloading.release();
+    expect(await f.server.rpc(threadOpen, original, f.paseo)).toMatchObject({ status: "cached" });
+    expect(f.requests.filter(request => request.path === `/api/attachments/${attachment.id}/download`)).toHaveLength(1);
+    await expect(stat(join(issue.cwd, localAttachment(attachment, "issue")!.path))).rejects.toMatchObject({ code: "ENOENT" });
+  } finally { downloading.release(); deleting.release(); f.blockDownload(); }
+  expect(await waitForSync(f.server, f.paseo)).toMatchObject({ status: "ready" });
+  await expect(stat(privateDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readFile(userFile, "utf8")).toBe("user notes");
+  expect(await readFile(projectFile, "utf8")).toBe("user project");
+  expect(await readFile(outsideFile, "utf8")).toBe("outside scope");
+  expect(f.projects).toEqual([project]);
+  expect(f.workspaces.find(workspace => workspace.id === "user-workspace")?.archived).toBeUndefined();
+  expect(JSON.parse(await f.persisted())).toMatchObject({ owner: { profile: "office" }, connections: {} });
+  expect(f.posts).toEqual([]);
 });
 
 it("cleans the old profile before attempting to authenticate an unavailable target profile", async () => {

@@ -50,10 +50,11 @@ export class AttachmentCache {
   private readonly running = new Set<Promise<void>>();
   private readonly failures = new Map<string, number>();
   private resetting?: Promise<void>;
+  private paused = false;
   constructor(private readonly store: StateStore) {}
 
   ensure(connection: AuthenticatedConnection, address: Address, attachments: Attachment[]) {
-    if (this.resetting || connection.connectionKey !== address.connectionKey) return;
+    if (this.paused || this.resetting || connection.connectionKey !== address.connectionKey) return;
     for (const attachment of attachments) {
       const file = localAttachment(attachment, address.issueId);
       if (!file || this.pending.has(file.id) || (this.failures.get(file.id) ?? 0) > Date.now()) continue;
@@ -116,6 +117,9 @@ export class AttachmentCache {
       throw error;
     } finally { if (temporary) await rm(temporary, { force: true }); }
   }
+
+  async pause() { this.paused = true; await this.reset(); }
+  resume() { this.paused = false; }
 
   reset(): Promise<void> {
     if (this.resetting) return this.resetting;

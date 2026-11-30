@@ -195,6 +195,27 @@ it("reset aborts active streams, drops the queue and waits before allowing anoth
   } finally { blocked.release(); }
 });
 
+it("pause aborts a download and keeps ensure disabled through reset until resumed", async () => {
+  const f = await fixture(), attachment = file(), blocked = gate();
+  f.remote.download = async (_id, response) => { response.write("prefix"); await blocked.promise; response.end("tail"); };
+  f.cache.ensure(f.connection, address, [attachment]);
+  await expect.poll(() => f.requests.length).toBe(1);
+  try {
+    await f.cache.pause();
+    blocked.release();
+    f.cache.ensure(f.connection, address, [attachment]);
+    await f.cache.reset();
+    f.cache.ensure(f.connection, address, [attachment]);
+    await pause();
+    expect(f.requests).toHaveLength(1);
+    await expect(stat(join(f.cwd, ".multica"))).rejects.toMatchObject({ code: "ENOENT" });
+    f.remote.download = (_id, response) => { response.end("resumed"); };
+    f.cache.resume();
+    f.cache.ensure(f.connection, address, [attachment]);
+    await expect.poll(() => readFile(f.path(attachment), "utf8")).toBe("resumed");
+  } finally { blocked.release(); }
+});
+
 it.each([401, 403, 404, 500])("backs off HTTP %i in memory and clears failures on reset", async status => {
   const f = await fixture(), attachment = file();
   let now = Date.now();

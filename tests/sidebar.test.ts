@@ -2,6 +2,7 @@ import { rebuildPreflight, rebuildStart, rebuildStatus } from "../shared/rebuild
 import { StateStore } from "../server/state.js";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm, stat, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,8 @@ import { FakeServer, resync, hiddenObjects, waitForSync } from "./support/fake-s
 import { metadataHost } from "./support/metadata-host.js";
 import { multicaSettings, connectionStatus, taskRuleSchema, workspaceList, workspacePreview, workspaceRule, workspaceEnable } from "../shared/contracts.js";
 import { hiddenRestore } from "../shared/hiding.js";
+import { threadOpen } from "../shared/threads.js";
+import { localAttachment } from "../server/attachment-cache.js";
 
 const bootstrap = defineRpc({ name: "sync.bootstrap", input: z.object({}), output: z.object({ status: z.string() }) });
 const workspaces = defineRpc({ name: "workspace.list", input: z.object({}), output: z.object({ workspaces: z.array(z.object({ id: z.string(), name: z.string(), enabled: z.boolean() })) }) });
@@ -42,7 +45,7 @@ async function fixture(syncIntervalMs: number | null = 15_000, homePrefix = "mul
   const home = await mkdtemp(join(tmpdir(), homePrefix));
   cleanup.push(() => rm(home, { recursive: true, force: true }));
   const requests: string[] = [];
-  const comments: Array<{ id: string; issue_id: string; content: string }> = [];
+  const comments: Array<{ id: string; issue_id: string; content: string; attachments?: Array<{ id: string; filename: string; content_type: string; size_bytes: number }> }> = [];
   const runs: Array<{ id: string; issue_id: string; agent_id: string; status: string; completed_at?: string; error?: string | null; failure_reason?: string | null; work_dir?: string | null }> = [];
   const runResponses = new Map<string, { status: number; body?: unknown }>();
   const catalogResponses = new Map<string, { status: number; body?: unknown }>();
@@ -58,7 +61,8 @@ async function fixture(syncIntervalMs: number | null = 15_000, homePrefix = "mul
   const heldWorkspaceReads: Array<() => void> = [];
   const heldIssueReads: Array<(() => void) & { slug?: string }> = [];
   const heldRunReads: Array<() => void> = [];
-  const remote = { acknowledgeEvents: true, workspacesStatus: 200, holdWorkspaceReads: false, holdIssueReads: false, holdIssueWorkspace: "", holdRunReads: false, disconnectRuns: false, disconnect: false, authStatus: 200, issueStatus: 200, invalidIssuePage: false, nextPageFails: false, failingWorkspace: "", emptyNextPage: false };
+  const heldAttachmentReads: Array<() => void> = [];
+  const remote = { acknowledgeEvents: true, workspacesStatus: 200, holdWorkspaceReads: false, holdIssueReads: false, holdIssueWorkspace: "", holdRunReads: false, holdAttachmentReads: false, disconnectRuns: false, disconnect: false, authStatus: 200, issueStatus: 200, invalidIssuePage: false, nextPageFails: false, failingWorkspace: "", emptyNextPage: false };
   const http = createServer((request, response) => {
     requests.push(request.url!);
     scopes.push({ path: request.url!, slug: request.headers["x-workspace-slug"] as string | undefined });
@@ -66,6 +70,12 @@ async function fixture(syncIntervalMs: number | null = 15_000, homePrefix = "mul
     const url = new URL(request.url!, "http://localhost");
     const catalog = catalogResponses.get(url.pathname);
     if (catalog) { response.statusCode = catalog.status; response.end(JSON.stringify(catalog.body ?? {})); return; }
+    if (/^\/api\/attachments\/[^/]+\/download$/.test(url.pathname)) {
+      response.write("# Cached ");
+      const reply = () => response.end("attachment\n");
+      if (remote.holdAttachmentReads) heldAttachmentReads.push(reply); else reply();
+      return;
+    }
     if (url.pathname === "/api/issues") {
       if (remote.disconnect) { response.destroy(); return; }
       response.statusCode = remote.nextPageFails && (!remote.failingWorkspace || remote.failingWorkspace === request.headers["x-workspace-slug"]) && Number(url.searchParams.get("offset")) > 0 ? 503 : remote.issueStatus;
@@ -219,7 +229,7 @@ async function fixture(syncIntervalMs: number | null = 15_000, homePrefix = "mul
   }
   const { server, dispose } = start();
   const paseo = { hosts: { list: async () => ({ self: { serverId: "owning-daemon" } }) } } as unknown as PaseoApi;
-  return { server, requests, paseo, native, home, issues, comments, start, dispose, host, connectHost, remote, heldWorkspaceReads, heldIssueReads, heldRunReads, runResponses, catalogResponses, websocket, websocketRequests, signal, scopes, workspaces, workspaceIssues, runs, effects, creations };
+  return { server, requests, paseo, native, home, issues, comments, start, dispose, host, connectHost, remote, heldWorkspaceReads, heldIssueReads, heldRunReads, heldAttachmentReads, runResponses, catalogResponses, websocket, websocketRequests, signal, scopes, workspaces, workspaceIssues, runs, effects, creations };
 }
 
 it("client bootstrap leaves the native sidebar empty until a workspace rule is explicitly enabled", async () => {
@@ -2241,6 +2251,10 @@ it.each(["discovery", "recheck"])("rebuild removes local placeholder files while
   const connectionKey = (await f.server.rpc(connectionStatus, {}, f.paseo)).connectionKey!;
   const [removedProject, retainedProject] = f.native.projects;
   const removedMarker = join(removedProject.cwd, "removed-marker"), retainedMarker = join(retainedProject.cwd, "retained-marker");
+  const issueDirectory = f.native.workspaces.find(workspace => workspace.projectId === retainedProject.projectId)!.cwd;
+  const privateDirectory = join(issueDirectory, ".multica");
+  await mkdir(privateDirectory, { recursive: true }); await writeFile(join(privateDirectory, "private.md"), "old attachment");
+  const userFile = join(issueDirectory, "user-notes.txt"); await writeFile(userFile, "user notes");
   const otherDirectory = join(f.home, "multica-provider/placeholders", "f".repeat(20), "other-project");
   const otherMarker = join(otherDirectory, "other-marker");
   await mkdir(otherDirectory, { recursive: true });
@@ -2264,7 +2278,59 @@ it.each(["discovery", "recheck"])("rebuild removes local placeholder files while
   await expect(readFile(removedMarker)).rejects.toMatchObject({ code: "ENOENT" });
   expect((await stat(removedProject.cwd)).isDirectory()).toBe(true);
   expect(await readFile(retainedMarker, "utf8")).toBe("retain");
+  await expect(stat(privateDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readFile(userFile, "utf8")).toBe("user notes");
   expect(await readFile(otherMarker, "utf8")).toBe("other");
+});
+
+it("rebuild pauses attachment downloads through cleanup and state reset, preserves out-of-scope copies and resumes afterwards", async () => {
+  const f = await fixture(60_000); f.remote.acknowledgeEvents = false;
+  const attachment = { id: randomUUID(), filename: "in-flight.md", content_type: "text/markdown", size_bytes: 100 };
+  f.comments.push({ id: "attachment-root", issue_id: "issue-one", content: "Attachment", attachments: [attachment] });
+  await f.server.syncRpc(enable, { workspaceId: "remote-workspace", enabled: true }, f.paseo);
+  const connectionKey = (await f.server.rpc(connectionStatus, {}, f.paseo)).connectionKey!;
+  const agent = f.native.agents.find(agent => agent.labels["multica.discussion"] === "attachment-root")!;
+  const address = { connectionKey, issueId: "issue-one", rootId: "attachment-root" };
+  const target = join(agent.cwd, localAttachment(attachment, "issue-one")!.path);
+  const store = new StateStore(join(f.home, "multica-provider"));
+  const outside = join(store.directory, "placeholders", `${connectionKey.slice(0, 20)}-outside`, "issue");
+  const outsideFile = join(outside, ".multica", "private.md");
+  await mkdir(join(outside, ".multica"), { recursive: true }); await writeFile(outsideFile, "outside scope");
+  await f.dispose();
+  await store.update(state => {
+    const issue = structuredClone(state.connections[connectionKey].issues["issue-two"]);
+    issue.cwd = outside;
+    state.connections[connectionKey].issues["issue-two"] = issue;
+  });
+  const { server } = f.start();
+  f.remote.holdAttachmentReads = true;
+  expect(await server.rpc(threadOpen, address, f.paseo)).toMatchObject({ status: "ready" });
+  await expect.poll(() => f.heldAttachmentReads.length).toBe(1);
+  let reached!: () => void, release!: () => void;
+  const resetting = new Promise<void>(resolve => { reached = resolve; }), blocked = new Promise<void>(resolve => { release = resolve; });
+  const removeDetails = StateStore.prototype.removeRunDetails;
+  const reset = vi.spyOn(StateStore.prototype, "removeRunDetails").mockImplementationOnce(async function(this: StateStore, key) {
+    reached(); await blocked; await removeDetails.call(this, key);
+  });
+  try {
+    expect(await server.rpc(rebuildStart, { connectionKey }, f.paseo)).toMatchObject({ started: true });
+    await resetting; // clean has finished; the old mapping still exists until reset completes.
+    expect((await new StateStore(store.directory).read()).connections[connectionKey].issues["issue-one"].cwd).toBe(agent.cwd);
+    await expect(stat(agent.cwd)).rejects.toMatchObject({ code: "ENOENT" });
+    f.remote.holdAttachmentReads = false;
+    for (const reply of f.heldAttachmentReads.splice(0)) reply();
+    // An RPC refresh can still read this old mapping; its ensure must be ignored while paused.
+    expect(await server.rpc(threadOpen, address, f.paseo)).toMatchObject({ status: "ready" });
+    expect(f.requests.filter(path => path === `/api/attachments/${attachment.id}/download`)).toHaveLength(1);
+    await expect(stat(agent.cwd)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(outsideFile, "utf8")).toBe("outside scope");
+  } finally { release(); reset.mockRestore(); f.remote.holdAttachmentReads = false; for (const reply of f.heldAttachmentReads.splice(0)) reply(); }
+  expect(await finishRebuild(server, f.paseo, connectionKey)).toMatchObject({ status: "completed" });
+  await expect(stat(target)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await server.rpc(threadOpen, address, f.paseo)).toMatchObject({ status: "ready" });
+  await expect.poll(() => readFile(target, "utf8")).toBe("# Cached attachment\n");
+  expect(f.requests.filter(path => path === `/api/attachments/${attachment.id}/download`)).toHaveLength(2);
+  expect(await readFile(outsideFile, "utf8")).toBe("outside scope");
 });
 
 it("rebuild fails before resetting local state when placeholder cleanup fails and retries after the scope is repaired", async () => {

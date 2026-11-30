@@ -230,7 +230,7 @@ export function createServerContribution(dependencies: Partial<ServerDependencie
     // Subscriptions report saves, resets and migrations; read the initial values separately.
     void settings.read().then(state => { if (!settingsObserved) return observeSettings(state); }).catch(() => {});
     const unsubscribeSettings = settings.subscribe(observeSettings);
-    const rebuild = new DataRebuild(store, connection, synchronizer, lifecycle, runDetails, runs);
+    const rebuild = new DataRebuild(store, connection, synchronizer, lifecycle, runDetails, runs, cache);
     server.handle(rebuildPreflight, (input, context) => rebuild.preflight(input.connectionKey, context.paseo));
     server.handle(rebuildStart, (input, context) => rebuild.start(input.connectionKey, context.paseo, input.acknowledgedRunIds));
     server.handle(rebuildStatus, input => rebuild.status(input.connectionKey));
