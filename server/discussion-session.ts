@@ -179,7 +179,7 @@ export class DiscussionSession {
     emit({ type: "session.opened", requestId: input.requestId, sessionId: input.sessionId, capabilities,
       restoration: "core", persistence: this.persistence, cwd: issue.cwd, title: issue.title,
       description: address.rootId === "main" ? taskDescriptionSummary(issue.description) : `Thread · ${issue.title}` });
-    const projection = new RunProjection(input.sessionId, address.rootId, emit, runId => runDetails.get(address, runId));
+    const projection = new RunProjection(input.sessionId, address, emit, runId => runDetails.get(address, runId));
     this.projection = projection;
     const agentId = address.rootId === "main" ? issue.mainAgentId : issue.threads[address.rootId]?.agentId;
     // Imports need child events in their collected history. Persisted agents

@@ -13,6 +13,8 @@ import { deliverySummary } from "./shared/delivery.js";
 import { MentionPicker, composerItemRegistrar } from "./client/mention-picker.js";
 import { AttachmentPreviewPanel } from "./client/attachment-preview.js";
 import { DiscussionListPanel } from "./client/discussion-list.js";
+import { RunRetry } from "./client/run-retry.js";
+import { runRetryCardSchema } from "./shared/runs.js";
 
 export default function contribute(client: PluginClientContext) {
   let disposed = false;
@@ -40,11 +42,13 @@ export default function contribute(client: PluginClientContext) {
   const removeDivider = client.addTimelineRenderer({ kind: "comment-divider", version: 1, schema: commentDividerSchema, Component: CommentDivider });
   const removeEvent = client.addTimelineRenderer({ kind: "comment-event", version: 1, schema: commentEventSchema, Component: CommentEvent });
   const removeAskuser = client.addTimelineRenderer({ kind: "askuser", version: 1, schema: askuserCardSchema, Component: AskuserCard });
+  const removeRunRetry = client.addTimelineRenderer({ kind: "run-retry", version: 1, schema: runRetryCardSchema, Component: RunRetry });
   const removeDelivery = client.addTimelineRenderer({ kind: "comment-delivery", version: 1, schema: deliverySummary, Component: props => <DeliveryStatus {...props} client={client} /> });
   return () => {
     disposed = true;
     clearInterval(timer);
     removeAskuser();
+    removeRunRetry();
     removeDelivery();
     removeAttachmentPanel();
     removeDiscussionPanel();

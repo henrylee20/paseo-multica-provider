@@ -354,7 +354,7 @@ it.each(["root", "main"])("the invisible %s thread renderer still opens history 
   });
   const dispose = setup({ addWorkspacePanel: () => () => {}, rpc: async () => ({ status: "ready" }), addSettingsScreen: () => () => {}, addScreen: () => () => {}, addSidebarHeaderItem: () => () => {},
     addTimelineRenderer: (renderer: any) => { renderers.push(renderer); return () => {}; } });
-  expect(renderers.map(renderer => renderer.kind)).toEqual(["task-description", "thread", "comment-divider", "comment-event", "askuser", "comment-delivery"]);
+  expect(renderers.map(renderer => renderer.kind)).toEqual(["task-description", "thread", "comment-divider", "comment-event", "askuser", "run-retry", "comment-delivery"]);
   expect(calls).toEqual([]);
   const address = { connectionKey: "connection", issueId: "issue", rootId };
   const theme = { colors: { foreground: "black", foregroundMuted: "gray" } };
@@ -1864,6 +1864,79 @@ async function askuserActionHarness(answer: Answer, extra: Record<string, unknow
   const render = () => { buttons.length = 0; return tree.render(createElement(renderer.Component as FunctionComponent<any>, { item: { data: renderer.schema.parse(base) }, theme: { colors: { foreground: "fg", foregroundMuted: "muted", statusDanger: "danger" } } })); };
   return { calls, buttons, render, button: (label: string) => { render(); const button = buttons.find(button => button.accessibilityLabel === label); expect(button, label).toBeDefined(); return button!; }, dispose: () => { tree.unmount(); dispose(); } };
 }
+
+async function runRetryHarness(answer: Answer, status = "failed") {
+  const tree = componentTree();
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const buttons: Array<{ accessibilityLabel: string; disabled?: boolean; style: Record<string, unknown>; onPress(): unknown }> = [];
+  const views: Array<{ style: Record<string, unknown> }> = [];
+  const texts: Array<{ accessibilityRole?: string; style: Record<string, unknown>; children: unknown }> = [];
+  const renderers: PluginTimelineRendererContribution[] = [];
+  const base = { connectionKey: "connection", issueId: "issue", runId: "source-run", agentName: "Builder", status };
+  const setup = await bundledContribution("../index.client.tsx", {
+    react: tree.react,
+    "@getpaseo/plugin/client": { useRpc: (contract: { name: string }) => async (input: unknown) => {
+      calls.push({ name: contract.name, input }); return answer(contract.name, input);
+    } },
+    "@getpaseo/plugin/client/ui": {},
+    "react-native": { View: (props: any) => { views.push(props); return props.children; }, Text: (props: any) => { texts.push(props); return props.children; },
+      Pressable: (props: any) => { buttons.push(props); return props.children; } },
+  });
+  const dispose = setup({ addWorkspacePanel: () => () => {}, rpc: async () => ({ status: "ready" }), addSettingsScreen: () => () => {}, addSidebarHeaderItem: () => () => {},
+    addTimelineRenderer: (renderer: PluginTimelineRendererContribution) => { renderers.push(renderer); return () => { renderers.splice(renderers.indexOf(renderer), 1); }; } });
+  expect(renderers.map(renderer => renderer.kind)).toEqual(["task-description", "thread", "comment-divider", "comment-event", "askuser", "run-retry", "comment-delivery"]);
+  const renderer = renderers.find(renderer => renderer.kind === "run-retry")!;
+  expect(renderer.version).toBe(1);
+  expect(renderer.schema.safeParse({ ...base, status: "completed" }).success).toBe(false);
+  const render = () => {
+    buttons.length = 0; views.length = 0; texts.length = 0;
+    return tree.render(createElement(renderer.Component as FunctionComponent<any>, { item: { data: renderer.schema.parse(base) },
+      theme: { colors: { foreground: "fg", foregroundMuted: "muted", statusDanger: "danger", border: "border", surface1: "card", accent: "accent" } } }));
+  };
+  return { calls, buttons, views, texts, render, button: (label: string) => {
+    render(); const button = buttons.find(button => button.accessibilityLabel === label); expect(button, label).toBeDefined(); return button!;
+  }, dispose: () => { tree.unmount(); dispose(); expect(renderers).toEqual([]); } };
+}
+
+it.each(["failed", "cancelled"])("the compiled retry card for a %s Run requires confirmation, permits cancel, and stays available after success", async status => {
+  const h = await runRetryHarness(() => ({ runId: "new-run" }), status);
+  try {
+    expect(h.render()).toContain(`Builder 的 Run ${status === "failed" ? "失败" : "已取消"}`);
+    expect(h.render()).not.toContain("source-run");
+    expect(h.views[0].style).toMatchObject({ padding: 12, borderWidth: 1, borderColor: "border", borderRadius: 12, backgroundColor: "card" });
+    expect(h.button("重试运行").style).toMatchObject({ backgroundColor: "accent" });
+    h.button("重试运行").onPress();
+    expect(h.render()).toContain("在 Multica 触发新的执行，并取消该智能体在此任务中尚未开始的排队 Run");
+    expect(h.calls).toEqual([]);
+    h.button("取消").onPress(); expect(h.render()).not.toContain("确认继续"); expect(h.calls).toEqual([]);
+    h.button("重试运行").onPress(); h.button("确认重试").onPress();
+    await vi.waitFor(() => expect(h.render()).toContain("已提交重试，新的 Run 将出现在本讨论中。"));
+    expect(h.calls).toEqual([{ name: "run.retry", input: { connectionKey: "connection", issueId: "issue", runId: "source-run", confirmed: true } }]);
+    expect(h.button("重试运行").disabled).toBe(false);
+    h.button("重试运行").onPress(); expect(h.calls).toHaveLength(1);
+    h.button("确认重试").onPress();
+    await vi.waitFor(() => { expect(h.button("重试运行").disabled).toBe(false); });
+    expect(h.calls).toHaveLength(2);
+  } finally { h.dispose(); }
+});
+
+it("the compiled retry card disables in-flight actions and shows failures as danger alerts without resubmitting", async () => {
+  let reject!: (error: Error) => void;
+  const h = await runRetryHarness(() => new Promise((_, fail) => { reject = fail; }));
+  try {
+    h.button("重试运行").onPress();
+    const confirm = h.button("确认重试"); confirm.onPress(); confirm.onPress();
+    expect(h.calls).toHaveLength(1);
+    expect(h.button("正在提交…").disabled).toBe(true);
+    reject(new Error("重试结果未确认，请先在 Multica 核对。"));
+    await vi.waitFor(() => expect(h.render()).toContain("重试结果未确认"));
+    expect(h.texts.find(text => text.accessibilityRole === "alert")).toMatchObject({ style: { color: "danger" }, children: "重试结果未确认，请先在 Multica 核对。" });
+    expect(h.render()).not.toContain("已提交重试");
+    expect(h.button("重试运行").disabled).toBe(false);
+    h.button("重试运行").onPress(); h.button("取消").onPress();
+    expect(h.calls).toHaveLength(1);
+  } finally { h.dispose(); }
+});
 
 
 it("the compiled askuser card reopens locally collapsed forms and requires a separate confirmation before remote skip", async () => {
