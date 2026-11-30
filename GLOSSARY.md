@@ -30,6 +30,10 @@ _Avoid_: 未指明产品的 workspace、Multica 工作区、Paseo 项目
 为满足 Paseo 交互式工作区要求而在 daemon 主机创建的非 Git 本地目录，不代表 Multica 远端代码仓库。
 _Avoid_: 远端代码仓库、Git 工作树
 
+**附件本地副本（Local attachment copy）**：
+同步评论附件在 daemon 主机本地占位目录中的只读副本，供 Paseo 原生文件查看器打开。
+_Avoid_: 附件缓存清单、下载记录
+
 ### 讨论、消息与提问
 
 **任务讨论串（Thread）**：
