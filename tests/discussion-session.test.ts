@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { AskUsers } from "../server/askuser.js";
+import { AttachmentCache } from "../server/attachment-cache.js";
 import { CommentDelivery } from "../server/delivery.js";
 import { threadPersistence } from "../server/discussion-identity.js";
 import { DiscussionLifecycle } from "../server/discussion-lifecycle.js";
@@ -45,7 +46,7 @@ async function fixture(seed: (issue: IssueMapping) => void, registeredHost?: (ag
   const unavailable = async (): Promise<never> => { unexpectedCalls++; throw new Error("This local projection test must not request remote dependencies"); };
   const lifecycle = new DiscussionLifecycle(), metadata = new DiscussionMetadata(store);
   const askusers = new AskUsers(store, unavailable, lifecycle);
-  const threads = new ThreadSynchronizer(store, unavailable, metadata, askusers);
+  const threads = new ThreadSynchronizer(store, unavailable, metadata, askusers, new AttachmentCache(store));
   const runs = new RunSynchronizer(store), runDetails = new RunDetails(store, unavailable);
   const deliveries = new CommentDelivery(store, unavailable, unavailable, lifecycle);
   const stops = new StopCoordinator(store, unavailable, runs), descriptions = new TaskDescriptions(store);

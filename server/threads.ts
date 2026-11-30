@@ -13,9 +13,11 @@ import { discussionKeys } from "../shared/discussion.js";
 import type { threadAddress } from "../shared/threads.js";
 import type { AskUsers } from "./askuser.js";
 import { providerId, threadPersistence } from "./discussion-identity.js";
+import { localAttachment, type AttachmentCache } from "./attachment-cache.js";
 
 type Address = z.infer<typeof threadAddress>;
-const attachmentSchema = z.object({ id: z.string().optional().catch(undefined), filename: z.string().optional().catch(undefined), content_type: z.unknown().optional(), file_name: z.string().optional().catch(undefined), name: z.string().optional().catch(undefined), url: z.string().optional().catch(undefined), download_url: z.string().optional().catch(undefined) }).catch({});
+const attachmentSchema = z.object({ id: z.string().optional().catch(undefined), filename: z.string().optional().catch(undefined), content_type: z.unknown().optional(), file_name: z.string().optional().catch(undefined), name: z.string().optional().catch(undefined), url: z.string().optional().catch(undefined), download_url: z.string().optional().catch(undefined),
+  size_bytes: z.number().optional().catch(undefined), markdown_url: z.string().optional().catch(undefined), issue_id: z.string().nullish().catch(undefined) }).catch({});
 const commentSchema = z.object({
   id: z.string(), issue_id: z.string(), parent_id: z.string().nullish(), content: z.string(),
   author_id: z.string(), author_type: z.enum(["member", "agent", "system"]), type: z.enum(["comment", "status_change", "progress_update", "system"]),
@@ -45,15 +47,18 @@ function rootsOf(comments: Map<string, Comment>): Map<string, string | undefined
   }
   return roots;
 }
-function body(comment: Comment, apiUrl: string): string {
+function body(comment: Comment, apiUrl: string, localIssueId?: string): string {
   const links = (comment.attachments ?? []).map(attachment => {
-    const url = attachment.url ?? attachment.download_url;
-    if (!url) return `[附件 ${attachment.filename ?? attachment.file_name ?? attachment.name ?? attachment.id ?? ""}：链接不可用]`;
-    let href: URL;
-    try { href = new URL(url, `${apiUrl}/`); } catch { return "[附件：链接不可用]"; }
-    if (!/^https?:$/.test(href.protocol)) return "[附件：链接不可用]";
+    const url = attachment.markdown_url ?? attachment.url ?? attachment.download_url;
+    let href: URL | undefined;
+    try { if (url) href = new URL(url, `${apiUrl}/`); } catch { /* Unusable remote link. */ }
+    if (href && (!/^https?:$/.test(href.protocol) || href.username || href.password)) href = undefined;
     const label = (attachment.filename ?? attachment.file_name ?? attachment.name ?? attachment.id ?? "附件").replace(/[\\\[\]]/g, "\\$&");
-    return `[${label}](${href.href.replace(/\(/g, "%28").replace(/\)/g, "%29")})`;
+    const remote = href?.href.replace(/\(/g, "%28").replace(/\)/g, "%29");
+    const local = localIssueId ? localAttachment(attachment, localIssueId) : undefined;
+    if (local) return `[${label}](${local.href})${remote ? ` · [在 Multica 查看](${remote})` : ""}`;
+    if (!url) return `[附件 ${attachment.filename ?? attachment.file_name ?? attachment.name ?? attachment.id ?? ""}：链接不可用]`;
+    return remote ? `[${label}](${remote})` : "[附件：链接不可用]";
   });
   return [comment.content, ...links].filter(Boolean).join("\n\n");
 }
@@ -78,7 +83,7 @@ export class ThreadSynchronizer {
   private readonly pending = new Map<string, Promise<void>>();
   private readonly refreshes = new Map<string, number>();
   private waitForDeliveries: () => Promise<void> = async () => {};
-  constructor(private readonly store: StateStore, private readonly connection: () => Promise<AuthenticatedConnection>, private readonly metadata: DiscussionMetadata, private readonly askusers: AskUsers) {}
+  constructor(private readonly store: StateStore, private readonly connection: () => Promise<AuthenticatedConnection>, private readonly metadata: DiscussionMetadata, private readonly askusers: AskUsers, private readonly cache: AttachmentCache) {}
   coordinateDeliveries(wait: () => Promise<void>) { this.waitForDeliveries = wait; }
   refreshSequence(address: Address) { return this.refreshes.get(key(address)) ?? 0; }
   subscribe(address: Address, deliver: (row: StoredRow, includeOriginal?: boolean) => void, recovery = false, refreshed?: (sequence: number) => void) {
@@ -262,7 +267,9 @@ export class ThreadSynchronizer {
           if (previous?.revision !== undefined && comment.revision !== undefined && comment.revision < previous.revision) continue;
           const deleted = !!comment.deleted_at;
           const text = body(comment, connection.apiUrl);
-          const fingerprint = hash([comment.content, comment.type, comment.author_id, comment.author_type, comment.attachments ?? [], deleted]);
+          // Newly read cache metadata must not turn an unchanged old comment into a correction.
+          const attachments = (comment.attachments ?? []).map(({ size_bytes, markdown_url, issue_id, ...original }) => original);
+          const fingerprint = hash([comment.content, comment.type, comment.author_id, comment.author_type, attachments, deleted]);
           if (previous?.fingerprint === fingerprint && previous.deleted === deleted) continue;
           const source = { commentId: comment.id, sourceCreatedAt: comment.created_at, sourceUpdatedAt: comment.updated_at };
           if (deleted || previous) {
@@ -279,7 +286,7 @@ export class ThreadSynchronizer {
             const name = comment.author_type === "member" ? members.find(member => member.user_id === comment.author_id)?.name ?? `成员 ${comment.author_id}`
               : agents.find(agent => agent.id === comment.author_id)?.name ?? `Agent ${comment.author_id}`;
             append({ ...source, id: `multica:comment:${comment.id}`, role: own ? "user" : "assistant",
-              text: own ? (outgoing ? issue.commentInputs[outgoing].body ?? text : text) : `${name}: \n\n${text}`, ...(outgoing ? { clientMessageId: outgoing } : {}) });
+              text: own ? (outgoing ? issue.commentInputs[outgoing].body ?? text : text) : `${name}: \n\n${body(comment, connection.apiUrl, address.issueId)}`, ...(outgoing ? { clientMessageId: outgoing } : {}) });
             if (outgoing && issue.commentInputs[outgoing].body !== undefined && issue.commentInputs[outgoing].body !== comment.content)
               append({ ...source, id: `multica:correction:${comment.id}:${comment.revision ?? hash([fingerprint, comment.updated_at])}`, role: "event", category: "correction", text });
           }
@@ -292,6 +299,7 @@ export class ThreadSynchronizer {
         }
         thread.historyLoaded = true;
       });
+      this.cache.ensure(connection, address, [...comments.values()].filter(comment => !comment.deleted_at).flatMap(comment => comment.attachments ?? []));
       try {
         if (discoverCards) await this.askusers.discover(connection, workspace, address.issueId, [...comments.values()], roots, address.rootId);
       } finally {

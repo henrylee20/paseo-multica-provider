@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { attachmentPreview } from "../shared/attachments.js";
-import { previewAttachment } from "../server/attachments.js";
+import { downloadAttachment, previewAttachment } from "../server/attachments.js";
 import { remoteFetch } from "../server/connection.js";
 import { createServerContribution } from "../server/contribute.js";
 import { StateStore, connectionState, issueSchema } from "../server/state.js";
@@ -188,4 +188,26 @@ it.each([undefined, "follow"] as const)("remoteFetch still rejects automatic red
   f.remote.download = (_request, response) => { response.writeHead(302, { Location: `${f.storageUrl}/signed` }); response.end(); };
   await expect(remoteFetch({ apiUrl: f.apiUrl, token, userId: "me", connectionKey: f.address.connectionKey }, "/api/attachments/file/download", { redirect })).rejects.toThrow();
   expect(f.requests.map(request => request.path)).toEqual(["/api/attachments/file/download"]);
+});
+
+it.each(["length", "stream"])("shared downloads fail rather than returning a truncated %s payload", async mode => {
+  const f = await fixture();
+  f.remote.download = (_request, response) => {
+    if (mode === "length") response.setHeader("Content-Length", 9);
+    response.write("12345678"); response.end("9");
+  };
+  await expect(downloadAttachment({ apiUrl: f.apiUrl, token, userId: "me", connectionKey: f.address.connectionKey }, "file", { limit: 8, overflow: "fail" }))
+    .rejects.toMatchObject({ message: "附件下载失败（超过大小上限）。" });
+});
+
+it("shared downloads honor an extra cancellation signal while reading a stream", async () => {
+  const f = await fixture(), controller = new AbortController();
+  let entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  f.remote.download = (_request, response) => { response.write("prefix"); entered(); };
+  const downloading = downloadAttachment({ apiUrl: f.apiUrl, token, userId: "me", connectionKey: f.address.connectionKey }, "file", { limit: 100, overflow: "fail", signal: controller.signal });
+  const rejected = expect(downloading).rejects.toMatchObject({ message: "附件下载失败（网络错误、超时或登录上下文已变化）。" });
+  await started;
+  controller.abort();
+  await rejected;
 });
