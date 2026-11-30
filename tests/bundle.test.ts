@@ -554,14 +554,15 @@ async function discussionHarness(answer: (input: { workspaceId: string }) => unk
 it("the discussion panel renders status flags and opens only mapped Thread agents through host navigation", async () => {
   const year = new Date().getFullYear();
   const h = await discussionHarness(() => ({ identifier: "PRD-1", hiddenCount: 2, threads: [
-    { rootId: "one", title: "有映射的 Thread", agentId: "thread-agent", lastActivityAt: `${year}-11-24T09:30:00`, running: true, pendingAskuser: true },
+    { rootId: "one", title: "有映射的 Thread", agentId: "thread-agent", lastActivityAt: `${year}-11-24T09:30:00`, commentCount: 12, running: true, pendingAskuser: true },
     { rootId: "two", title: "暂未映射的 Thread", running: false, pendingAskuser: false },
   ] }));
   try {
     expect(h.panel()).toBe("正在加载");
     await vi.waitFor(() => expect(h.panel()).toContain("PRD-1 · 2 个 Thread"));
     const text = h.panel();
-    expect(text).toContain("11-24 09:30执行中待回答");
+    expect(text).toContain("11-24 09:30 · 12 条评论执行中待回答");
+    expect(h.texts.find(text => text.children === "11-24 09:30 · 12 条评论")?.style).toEqual({ color: h.colors.foregroundMuted, fontSize: 12 });
     expect(text).toContain("另有 2 个已隐藏讨论，可在 Multica 设置页恢复。");
     expect(text).not.toMatch(/主讨论|· 当前/);
     expect(h.texts.filter(text => text.numberOfLines === 2).map(text => text.children)).toEqual(["有映射的 Thread", "暂未映射的 Thread"]);
@@ -575,6 +576,22 @@ it("the discussion panel renders status flags and opens only mapped Thread agent
     expect(h.openAgent).toHaveBeenCalledExactlyOnceWith({ agentId: "thread-agent" });
     expect(h.panel({ navigation: undefined })).toContain("当前 Paseo 版本不支持从面板打开，请在侧边栏打开对应讨论。");
     expect(h.buttons).toEqual([]);
+  } finally { h.dispose(); }
+});
+
+it.each([undefined, 0, 12])("the discussion panel handles absent activity times with commentCount=%s", async commentCount => {
+  const h = await discussionHarness(() => ({ hiddenCount: 0, threads: [
+    { rootId: "one", title: "Thread", running: false, pendingAskuser: false, ...(commentCount === undefined ? {} : { commentCount }) },
+  ] }));
+  try {
+    h.panel();
+    await vi.waitFor(() => expect(h.panel()).toContain("1 个 Thread"));
+    const text = h.panel();
+    if (commentCount === undefined) expect(text).not.toContain("条评论");
+    else {
+      expect(h.texts.find(text => text.children === `${commentCount} 条评论`)?.style).toEqual({ color: h.colors.foregroundMuted, fontSize: 12 });
+      expect(text).not.toContain(" · ");
+    }
   } finally { h.dispose(); }
 });
 
