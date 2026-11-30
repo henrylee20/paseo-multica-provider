@@ -1,4 +1,11 @@
 import { z } from "zod";
+import { defineRpc } from "@getpaseo/plugin";
+
+const runRetryAddress = z.object({ connectionKey: z.string(), issueId: z.string(), runId: z.string() });
+export const runRetryCardSchema = runRetryAddress.extend({ agentName: z.string(), status: z.enum(["failed", "cancelled"]) });
+export type RunRetryCardData = z.infer<typeof runRetryCardSchema>;
+export const runRetry = defineRpc({ name: "run.retry", input: runRetryAddress.extend({ confirmed: z.literal(true) }), output: z.object({ runId: z.string().nullable() }) });
+export type RunRetryInput = z.infer<typeof runRetry.input>;
 
 export const runStatusSchema = z.enum(["queued", "dispatched", "running", "waiting_local_directory", "deferred", "completed", "failed", "cancelled"]);
 export const isActiveRun = (status: z.infer<typeof runStatusSchema>) => ["queued", "dispatched", "running", "waiting_local_directory", "deferred"].includes(status);

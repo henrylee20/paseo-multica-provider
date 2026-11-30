@@ -7,6 +7,7 @@ import type { StoredRun } from "./run-state.js";
 import { textSlice } from "./chunked-text.js";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { NativeHost } from "./native-host.js";
+import type { RunAddress } from "./runs.js";
 
 function rowKey(item: AgentTimelineItem | ProviderTimelineItem) {
   return item.type === "tool_call" ? `tool:${item.callId}` : item.type === "notification" ? `notification:${item.level}:${item.message}`
@@ -105,10 +106,10 @@ export class RunProjection {
     tools?: { seq: number; timestamp?: string; uses: number; callIds: Set<string>; results: Array<string | undefined> };
     ended?: StoredRun["status"]; changes: number;
   }>();
-  constructor(private readonly parentSessionId: string, private readonly rootId: string, private readonly emit: (event: ProviderEvent) => void,
+  constructor(private readonly parentSessionId: string, private readonly address: RunAddress, private readonly emit: (event: ProviderEvent) => void,
     private readonly detail: (runId: string) => RunDetail | undefined = () => undefined) {}
   async restore(host: NativeHost, agentId: string, issue: IssueMapping) {
-    const owned = Object.keys(issue.runs).filter(id => issue.runs[id].ownerRootId === this.rootId);
+    const owned = Object.keys(issue.runs).filter(id => issue.runs[id].ownerRootId === this.address.rootId);
     // Unknown history suppresses only the initial cached batch; future deltas
     // and status/terminal events remain live even if the host read fails.
     for (const id of owned) this.previous.set(id, null);
@@ -139,7 +140,7 @@ export class RunProjection {
     const markers: string[] = [];
     for (const runId of runIds) {
       const run = issue.runs[runId];
-      if (run.ownerRootId !== this.rootId) continue;
+      if (run.ownerRootId !== this.address.rootId) continue;
       let child = this.children.get(runId);
       const fresh = !child;
       if (!child) {
@@ -221,6 +222,10 @@ export class RunProjection {
       }
       if (!isActiveRun(run.status) && child.ended !== run.status) {
         this.emit({ type: "session.turn", sessionId: child.sessionId, turnId: runId, state: run.status === "cancelled" ? "canceled" : run.status as "completed" | "failed" });
+        if (run.status === "failed" || run.status === "cancelled") this.emit({ type: "timeline.item", sessionId: this.parentSessionId,
+          ...(run.completedAt && Number.isFinite(Date.parse(run.completedAt)) ? { timestamp: run.completedAt } : {}),
+          item: { type: "plugin", id: `multica:run-retry:${runId}`, pluginId: "multica", kind: "run-retry", version: 1,
+            data: { connectionKey: this.address.connectionKey, issueId: this.address.issueId, runId, agentName: run.agentName, status: run.status } } });
         child.ended = run.status;
       }
       if (fresh) this.emit({ type: "session.ready", sessionId: child.sessionId });

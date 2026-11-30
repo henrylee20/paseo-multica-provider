@@ -1153,12 +1153,26 @@ it("skip restoration emits markers discovered while closed exactly once and pres
 });
 
 it("does not poll execution details when subsessions are not negotiated", async () => {
-  const f = await fixture([{ id: "unsupported", issue_id: "issue", agent_id: "owned-agent", status: "running", trigger_comment_id: "root" }], true, [], false);
+  const f = await fixture(["running", "failed", "cancelled"].map(status => ({ id: `unsupported-${status}`, issue_id: "issue", agent_id: "owned-agent", status, trigger_comment_id: "root" })), true, [], false);
   expect((await f.connect()).capabilities).not.toContain("session.subsession");
   await resync(f.server, f.paseo, "remote-workspace");
   await new Promise(resolve => setTimeout(resolve, 2200));
   expect(f.requests.some(request => request.url.includes("/messages"))).toBe(false);
   expect(f.providerEvents.some(event => event.type === "session.opened" && event.parentSessionId)).toBe(false);
+  expect(f.providerEvents.some(event => event.type === "timeline.item" && event.item.type === "plugin" && event.item.kind === "run-retry")).toBe(false);
+});
+
+it("places terminal Run retry cards immediately after their markers in the owning discussion", async () => {
+  const f = await fixture(["failed", "cancelled"].map(status => ({ id: status, issue_id: "issue", agent_id: "owned-agent", status, trigger_comment_id: "child", created_at: "2026-11-24T10:00:00.5Z" })));
+  await loadDiscussion(f);
+  const parent = f.native.agents.find(agent => agent.labels["multica.discussion"] === "root")!;
+  const rows = f.timelines.get(parent.id)!;
+  for (const id of ["failed", "cancelled"]) {
+    const marker = rows.findIndex(row => row.id === `multica:run-marker:${id}`);
+    expect(marker).toBeGreaterThan(rows.findIndex(row => row.id === "multica:comment:child"));
+    expect(rows[marker + 1]).toMatchObject({ type: "plugin", id: `multica:run-retry:${id}`, kind: "run-retry", version: 1 });
+    expect([...f.timelines].filter(([, rows]) => rows.some(row => row.id === `multica:run-retry:${id}`)).map(([sessionId]) => sessionId)).toEqual([parent.id]);
+  }
 });
 
 it("ends a terminal child immediately while deferring messages behind a missing prefix until final fill", async () => {

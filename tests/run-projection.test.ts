@@ -4,6 +4,13 @@ import { issueSchema } from "../server/state.js";
 import type { RunDetail } from "../server/run-details.js";
 import { missingRunItems, RunProjection } from "../server/run-projection.js";
 import type { NativeHost } from "../server/native-host.js";
+import { runRetryCardSchema, runStatusSchema } from "../shared/runs.js";
+
+const address = { connectionKey: "connection", issueId: "issue", rootId: "main" };
+
+function retryRows(events: ProviderEvent[]) {
+  return events.flatMap(event => event.type === "timeline.item" && event.item.type === "plugin" && event.item.kind === "run-retry" ? [event] : []);
+}
 
 function fixture() {
   const issue = issueSchema.parse({ remoteWorkspaceId: "workspace", workspaceId: "native", cwd: "/placeholder", title: "Issue", description: "",
@@ -11,9 +18,60 @@ function fixture() {
   });
   const details: Record<string, RunDetail> = { run: { messages: [{ task_id: "run", issue_id: "issue", seq: 0, type: "text", content: "First available" }, { task_id: "run", issue_id: "issue", seq: 2, type: "text", content: "Last available" }] } };
   const events: ProviderEvent[] = [];
-  const projection = new RunProjection("parent", "main", event => events.push(event), runId => details[runId]);
+  const projection = new RunProjection("parent", address, event => events.push(event), runId => details[runId]);
   return { issue, events, projection, details };
 }
+
+it.each(runStatusSchema.options)("projects a retry card only for failed or cancelled Runs: %s", status => {
+  const { issue, projection, events } = fixture();
+  issue.runs.run.status = status;
+  projection.project(issue);
+  const rows = retryRows(events);
+  if (status !== "failed" && status !== "cancelled") { expect(rows).toEqual([]); return; }
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ sessionId: "parent", item: { type: "plugin", id: "multica:run-retry:run", pluginId: "multica", kind: "run-retry", version: 1,
+    data: { connectionKey: "connection", issueId: "issue", runId: "run", agentName: "Agent", status } } });
+  expect(runRetryCardSchema.parse(rows[0].item.type === "plugin" ? rows[0].item.data : null)).toMatchObject({ status });
+  const parentRows = events.filter(event => event.type === "timeline.item" && event.sessionId === "parent");
+  expect(parentRows).toMatchObject([{ item: { id: "multica:run-marker:run" } }, { item: { id: "multica:run-retry:run" } }]);
+  projection.project(issue);
+  expect(retryRows(events)).toHaveLength(1);
+});
+
+it.each([undefined, "other"])("does not expose retry in a discussion that does not own the Run (%s)", owner => {
+  const { issue, projection, events } = fixture();
+  issue.runs.run.status = "failed"; issue.runs.run.ownerRootId = owner;
+  projection.project(issue);
+  expect(events).toEqual([]);
+});
+
+it.each(["failed", "cancelled"] as const)("appends the retry card when a projected Run becomes %s and reopens with the same ID", status => {
+  const { issue, projection, events } = fixture();
+  issue.runs.run.status = "running";
+  projection.project(issue);
+  expect(retryRows(events)).toEqual([]);
+  const before = events.length;
+  issue.runs.run.status = status;
+  issue.runs.run.completedAt = "2026-11-28T01:02:03Z";
+  projection.project(issue, false);
+  const card = retryRows(events)[0];
+  expect(events.indexOf(card)).toBeGreaterThanOrEqual(before);
+  expect(card).toMatchObject({ sessionId: "parent", timestamp: issue.runs.run.completedAt, item: { id: "multica:run-retry:run" } });
+  const reopened: ProviderEvent[] = [];
+  issue.runs.run.markerProjected = true;
+  new RunProjection("reopened", address, event => reopened.push(event)).project(issue, false);
+  expect(retryRows(reopened)).toMatchObject([{ sessionId: "reopened", timestamp: card.timestamp, item: card.item }]);
+  expect(reopened.some(event => event.type === "timeline.item" && event.item.id === "multica:run-marker:run")).toBe(false);
+});
+
+it.each([undefined, "invalid", "2026-11-28T01:02:03Z"])("uses only valid Run completion times on retry cards (%s)", completedAt => {
+  const { issue, projection, events } = fixture();
+  issue.runs.run.status = "failed"; issue.runs.run.completedAt = completedAt;
+  projection.project(issue);
+  const card = retryRows(events)[0];
+  if (completedAt && completedAt !== "invalid") expect(card.timestamp).toBe(completedAt);
+  else expect(card).not.toHaveProperty("timestamp");
+});
 
 it("compacts terminal Run tools in source order while preserving text, reasoning, errors and metadata", () => {
   const { issue, events, projection, details } = fixture();
@@ -249,7 +307,7 @@ it("keeps the child identity across parent sessions and acknowledges explicit ch
   const { issue, events, projection } = fixture();
   projection.project(issue); issue.runs.run.markerProjected = true;
   const reopened: ProviderEvent[] = [];
-  new RunProjection("new-parent", "main", event => reopened.push(event)).project(issue, false);
+  new RunProjection("new-parent", address, event => reopened.push(event)).project(issue, false);
   expect(events.find(event => event.type === "session.opened")).toMatchObject({ sessionId: "multica:run:run", parentSessionId: "parent" });
   expect(reopened.find(event => event.type === "session.opened")).toMatchObject({ sessionId: "multica:run:run", parentSessionId: "new-parent" });
   expect(reopened.some(event => event.type === "timeline.item" && event.sessionId === "new-parent")).toBe(false);
@@ -420,7 +478,7 @@ it("continues a text segment across incremental reads and restores the same iden
   details.run.messages.push({ task_id: "run", issue_id: "issue", seq: 2, type: "text", content: "\n\nNext" });
   projection.project(issue);
   const replay: ProviderEvent[] = [];
-  new RunProjection("parent", "main", event => replay.push(event), runId => details[runId]).project(issue);
+  new RunProjection("parent", address, event => replay.push(event), runId => details[runId]).project(issue);
   for (const projected of [events, replay]) {
     const items = projected.flatMap(event => event.type === "timeline.item" && event.item.type === "assistant_message" ? [event.item] : []);
     expect(items.map(item => item.text)).toEqual(["First", "\n\nNext"]);

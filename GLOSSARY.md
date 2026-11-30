@@ -74,6 +74,10 @@ _Avoid_: Run、Thread、普通聊天、停止执行
 智能体围绕一项任务的一次远端执行活动（API 中的 `AgentTask`），可关联零个、一个或多个讨论串；每次重跑产生新的独立 Run。
 _Avoid_: Thread、Comment、同一 agent 多次执行的合称
 
+**重试运行（Run retry）**：
+用户以某次失败或已取消的 Run 为来源重新发起执行；每次重试产生新的独立 Run，源 Run 不重新进入运行状态。
+_Avoid_: 重发评论、恢复原 Run、Stop
+
 **展示归属（Run display ownership）**：
 一个 Run 的子代理唯一从属且首次确定后不再迁移的讨论（某个任务讨论串或本地主讨论）；不表示该 Run 仅处理该讨论串的输入。
 _Avoid_: 所有参与讨论串、远端运行所有权

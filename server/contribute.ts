@@ -1,7 +1,8 @@
 import { DataRebuild } from "./rebuild.js";
 import { rebuildPreflight, rebuildStart, rebuildStatus } from "../shared/rebuild.js";
 import { RunSynchronizer, sourceTime } from "./runs.js";
-import { isActiveRun } from "../shared/runs.js";
+import { isActiveRun, runRetry } from "../shared/runs.js";
+import { RunRetries } from "./run-retry.js";
 import { RunDetails } from "./run-details.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -136,6 +137,8 @@ export function createServerContribution(dependencies: Partial<ServerDependencie
     server.addHook("agent.archive.after", async ({ agent }) => { await hiding.archivedAgent(agent); });
     server.addHook("workspace.archive.after", async ({ workspace }) => { await hiding.archivedWorkspace(workspace.id); });
     const runs = new RunSynchronizer(store);
+    const retries = new RunRetries(store, connection, lifecycle, () => synchronizer.reconcile());
+    server.handle(runRetry, input => retries.retry(input));
     const runDetails = new RunDetails(store, connection);
     const stops = new StopCoordinator(store, connection, runs);
     server.handle(askuserSkip, input => askusers.skip(input, lifecycle));
