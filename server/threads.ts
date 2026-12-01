@@ -278,9 +278,13 @@ export class ThreadSynchronizer {
           if (previous?.revision !== undefined && comment.revision !== undefined && comment.revision < previous.revision) continue;
           const deleted = !!comment.deleted_at;
           const text = body(comment, connection.apiUrl);
-          // Newly read cache metadata must not turn an unchanged old comment into a correction.
-          const attachments = (comment.attachments ?? []).map(({ size_bytes, markdown_url, issue_id, ...original }) => original);
+          // Attachment links can rotate independently of comment edits.
+          const attachments = (comment.attachments ?? []).map(({ id, filename, file_name, name, content_type }) => ({ id, filename, file_name, name, content_type }));
           const fingerprint = hash([comment.content, comment.type, comment.author_id, comment.author_type, attachments, deleted]);
+          if (previous?.revision !== undefined && comment.revision !== undefined && previous.revision === comment.revision && previous.deleted === deleted) {
+            thread.observed[comment.id] = { fingerprint, deleted, revision: comment.revision, updatedAt: comment.updated_at };
+            continue;
+          }
           if (previous?.fingerprint === fingerprint && previous.deleted === deleted) continue;
           const source = { commentId: comment.id, sourceCreatedAt: comment.created_at, sourceUpdatedAt: comment.updated_at };
           if (deleted || previous) {
