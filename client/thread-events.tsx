@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { Markdown } from "@getpaseo/plugin/client/ui";
 import type { z } from "zod";
 import { threadOpen, threadSummarySchema, commentEventSchema, commentEventDetail, commentDividerSchema } from "../shared/threads.js";
 import { formatEventTime } from "./format.js";
@@ -37,7 +38,7 @@ export function CommentEvent({ item, theme }: PluginTimelineItemProps<z.infer<ty
   const time = formatEventTime(data.category === "system" ? data.sourceCreatedAt : data.sourceUpdatedAt ?? data.sourceCreatedAt);
   return <View style={{ gap: 6 }}>
     <Text style={{ color: theme.colors.foregroundMuted }}>{labels[data.category]}{time ? ` · ${time}` : ""}</Text>
-    <Text selectable style={{ color: theme.colors.foreground }}>{fullText ?? data.text}</Text>
+    <Markdown>{fullText ?? data.text}</Markdown>
     {data.truncated && fullText === null ? <Pressable accessibilityRole="button" onPress={() => {
       void detail({ connectionKey: data.connectionKey, issueId: data.issueId, rootId: data.rootId, recordId: data.recordId })
         .then(result => { setFullText(result.text); setFailure(null); }).catch(() => setFailure("无法读取完整记录，请重试。"));

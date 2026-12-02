@@ -25,6 +25,7 @@ afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await
 const stamp = "2026-11-24T10:00:00Z";
 const comment = (id: string, parent_id: string | null, content: string, author_id = "member-me", author_type = "member") => ({
   id, parent_id, content, author_id, author_type, source_task_id: undefined as string | null | undefined, issue_id: "issue", type: "comment", created_at: stamp, updated_at: stamp,
+  revision: undefined as number | undefined,
   attachments: [] as Array<{ id?: string; filename?: string; content_type?: unknown; size_bytes?: unknown; markdown_url?: unknown; issue_id?: unknown; url?: string; download_url?: string }>,
 });
 type Comment = ReturnType<typeof comment>;
@@ -594,7 +595,80 @@ it("does not download during summary discovery, delivers rows before downloads a
   expect(downloads().some(request => request.url.includes(deleted.id))).toBe(false);
 });
 
-it("preserves legacy fingerprints and stored remote-only originals after cache metadata appears, including skip restoration", async () => {
+it.each([
+  { label: "at the same revision", revision: 1 },
+  { label: "without a revision", revision: undefined },
+])("ignores rotating attachment URLs $label and preserves the original comment", async ({ revision }) => {
+  const f = await fixture(), parent = f.native.agents[1];
+  const source = f.comments[2];
+  source.revision = revision;
+  source.attachments = [{ id: "attachment", filename: "report.md", content_type: "text/markdown",
+    url: "https://storage.example/report?signature=0", download_url: "https://storage.example/download?signature=0" }];
+  expect(await loadDiscussion(f)).toEqual({ status: "ready" });
+  const original = f.timelines.get(parent.id)!.find(row => row.id === "multica:comment:grandchild");
+  expect(original).toMatchObject({ type: "assistant_message", text: "Lin Agent: \n\nGrandchild\n\n[report.md](https://storage.example/report?signature=0)" });
+  const rows = [...f.timelines.get(parent.id)!];
+  for (let refresh = 1; refresh <= 3; refresh++) {
+    source.attachments[0].url = `https://storage.example/report?signature=${refresh}`;
+    source.attachments[0].download_url = `https://storage.example/download?signature=${refresh}`;
+    expect(await loadDiscussion(f)).toEqual({ status: "ready" });
+    expect(f.timelines.get(parent.id)).toEqual(rows);
+    expect(f.timelines.get(parent.id)!.some(row => row.id.startsWith("multica:correction:"))).toBe(false);
+  }
+});
+
+it("silently upgrades a persisted URL-based fingerprint at the same revision after restart", async () => {
+  const f = await fixture(), parent = f.native.agents[1];
+  const source = f.comments[2];
+  source.revision = 7;
+  const attachment = { id: "attachment", filename: "report.md", content_type: "text/markdown",
+    url: "https://storage.example/report?signature=old", download_url: "https://storage.example/download?signature=old" };
+  source.attachments = [attachment];
+  await loadDiscussion(f);
+  const original = f.timelines.get(parent.id)!.find(row => row.id === "multica:comment:grandchild");
+  await f.dispose();
+  const file = join(f.home, "multica-provider", "state.json");
+  const snapshot = JSON.parse(await readFile(file, "utf8"));
+  const saved = snapshot.connections[parent.labels["multica.connection"]].issues.issue.threads.root;
+  const fingerprint = saved.observed.grandchild.fingerprint;
+  const legacy = createHash("sha256").update(JSON.stringify([source.content, source.type, source.author_id, source.author_type, [attachment], false])).digest("hex");
+  expect(legacy).not.toBe(fingerprint);
+  saved.observed.grandchild.fingerprint = legacy;
+  await writeFile(file, JSON.stringify(snapshot));
+  source.attachments = [{ ...attachment, url: "https://storage.example/report?signature=new", download_url: "https://storage.example/download?signature=new" }];
+  source.updated_at = "2026-11-24T11:00:00Z";
+  const started = f.start();
+  await f.reconnect();
+  expect(await loadDiscussion({ ...f, server: started.server })).toEqual({ status: "ready" });
+  const current = JSON.parse(await readFile(file, "utf8")).connections[parent.labels["multica.connection"]].issues.issue.threads.root;
+  expect(current.observed.grandchild).toEqual({ fingerprint, deleted: false, revision: 7, updatedAt: source.updated_at });
+  expect(current.rows).toEqual(saved.rows);
+  expect(f.timelines.get(parent.id)!.filter(row => row.id === "multica:comment:grandchild")).toEqual([original]);
+  expect(f.timelines.get(parent.id)!.some(row => row.id.startsWith("multica:correction:"))).toBe(false);
+});
+
+it.each(["body", "attachment ID"])("appends one correction when a new revision changes the %s and preserves the original comment", async change => {
+  const f = await fixture(), parent = f.native.agents[1];
+  const source = f.comments[2];
+  source.revision = 1;
+  source.attachments = [{ id: "original-attachment", filename: "report.md", content_type: "text/markdown", url: "https://multica.example/report" }];
+  await loadDiscussion(f);
+  const original = f.timelines.get(parent.id)!.find(row => row.id === "multica:comment:grandchild");
+  source.revision = 2;
+  source.updated_at = "2026-11-24T11:00:00Z";
+  if (change === "body") source.content = "Edited body";
+  else source.attachments[0].id = "replacement-attachment";
+  await loadDiscussion(f);
+  await loadDiscussion(f);
+  expect(f.timelines.get(parent.id)!.filter(row => row.id === "multica:comment:grandchild")).toEqual([original]);
+  expect(f.timelines.get(parent.id)!.filter(row => row.id.startsWith("multica:correction:"))).toMatchObject([
+    { id: "multica:correction:grandchild:2", type: "plugin", kind: "comment-event", data: {
+      category: "correction", text: `${source.content}\n\n[report.md](https://multica.example/report)`, sourceUpdatedAt: source.updated_at,
+    } },
+  ]);
+});
+
+it("preserves stable fingerprints and stored remote-only originals after cache metadata appears, including skip restoration", async () => {
   const f = await fixture(), parent = f.native.agents[1];
   const legacy = { id: randomUUID(), filename: "old.md", content_type: "text/markdown", url: "https://multica.example/old" };
   f.comments[1].attachments = [legacy];
@@ -604,7 +678,7 @@ it("preserves legacy fingerprints and stored remote-only originals after cache m
   const file = join(f.home, "multica-provider", "state.json");
   const snapshot = JSON.parse(await readFile(file, "utf8"));
   const saved = snapshot.connections[parent.labels["multica.connection"]].issues.issue.threads.root;
-  expect(saved.observed.child.fingerprint).toBe(createHash("sha256").update(JSON.stringify(["Child", "comment", "member-other", "member", [legacy], false])).digest("hex"));
+  expect(saved.observed.child.fingerprint).toBe(createHash("sha256").update(JSON.stringify(["Child", "comment", "member-other", "member", [{ id: legacy.id, filename: legacy.filename, content_type: legacy.content_type }], false])).digest("hex"));
   const enriched = { ...legacy, size_bytes: 20, markdown_url: "https://multica.example/permanent", issue_id: "issue" };
   f.comments[1].attachments = [enriched];
   await loadDiscussion(f);

@@ -349,7 +349,7 @@ it.each(["root", "main"])("the invisible %s thread renderer still opens history 
       calls.push({ name: contract.name, input });
       return { status: "ready" };
     } },
-    "@getpaseo/plugin/client/ui": {}, "react-native": { Text: "Text", View: "View", Pressable: "Pressable" },
+    "@getpaseo/plugin/client/ui": { Markdown: ({ children }: { children: string }) => children }, "react-native": { Text: "Text", View: "View", Pressable: "Pressable" },
     react: { useEffect: (effect: () => unknown) => effects.push(effect), useState: (initial: unknown) => [initial, () => {}] },
   });
   const dispose = setup({ addWorkspacePanel: () => () => {}, rpc: async () => ({ status: "ready" }), addSettingsScreen: () => () => {}, addScreen: () => () => {}, addSidebarHeaderItem: () => () => {},
@@ -372,6 +372,45 @@ it.each(["root", "main"])("the invisible %s thread renderer still opens history 
   expect(renderedText(event)).not.toContain("root");
   expect(renderedText(event)).not.toMatch(/发言时间|来源更新时间/);
   dispose();
+});
+
+it("the comment-event renderer uses host Markdown for its preview and loaded full record", async () => {
+  const tree = componentTree();
+  const markdown: string[] = [];
+  const buttons: Array<{ onPress(): void }> = [];
+  const calls: Array<{ name: string; input: unknown }> = [];
+  const renderers: Array<{ kind: string; schema: zod.ZodType; Component: any }> = [];
+  const preview = "## 更正\n\n[报告](https://multica.example/report)\n\n- [@Lin](mention://agent/lin)";
+  const full = `${preview}\n- **完整结果**`;
+  const setup = await bundledContribution("../index.client.tsx", {
+    react: tree.react,
+    "@getpaseo/plugin/client": { useRpc: (contract: { name: string }) => async (input: unknown) => {
+      calls.push({ name: contract.name, input });
+      return { text: full };
+    } },
+    "@getpaseo/plugin/client/ui": { Markdown: ({ children }: { children: string }) => { markdown.push(children); return children; } },
+    "react-native": { View: "View", Text: "Text", Pressable: (props: { onPress(): void; children: unknown }) => { buttons.push(props); return props.children; } },
+  });
+  const dispose = setup({ addWorkspacePanel: () => () => {}, rpc: async () => ({}), addSettingsScreen: () => () => {}, addSidebarHeaderItem: () => () => {},
+    addTimelineRenderer: (renderer: any) => { renderers.push(renderer); return () => {}; } });
+  try {
+    const renderer = renderers.find(renderer => renderer.kind === "comment-event")!;
+    const address = { connectionKey: "connection", issueId: "issue", rootId: "root", recordId: "correction" };
+    const data = renderer.schema.parse({ ...address, commentId: "comment", category: "correction", text: preview, truncated: true });
+    const render = () => {
+      markdown.length = 0; buttons.length = 0;
+      return tree.render(createElement(renderer.Component, { item: { data }, theme: { colors: {} } }));
+    };
+    expect(render()).toBe(`评论更正${preview}读取完整记录（当前显示摘要）`);
+    expect(markdown).toEqual([preview]);
+    expect(calls).toEqual([]);
+    expect(buttons).toHaveLength(1);
+    buttons[0].onPress();
+    await vi.waitFor(() => expect(render()).toBe(`评论更正${full}`));
+    expect(markdown).toEqual([full]);
+    expect(buttons).toEqual([]);
+    expect(calls).toEqual([{ name: "thread.event", input: address }]);
+  } finally { tree.unmount(); dispose(); }
 });
 
 it("the main-discussion success renderer shows only a brief Thread hint", async () => {
@@ -738,7 +777,7 @@ it("event titles use one compact local source time, omit IDs, and omit invalid t
   const renderers: Array<{ kind: string; schema: zod.ZodType; Component: any }> = [];
   const setup = await bundledContribution("../index.client.tsx", {
     react: { useState: (initial: unknown) => [initial, () => {}] },
-    "@getpaseo/plugin/client": { useRpc: () => async () => ({}) }, "@getpaseo/plugin/client/ui": {}, "react-native": { View: "View", Text: "Text" },
+    "@getpaseo/plugin/client": { useRpc: () => async () => ({}) }, "@getpaseo/plugin/client/ui": { Markdown: ({ children }: { children: string }) => children }, "react-native": { View: "View", Text: "Text" },
   });
   const dispose = setup({ addWorkspacePanel: () => () => {}, rpc: async () => ({}), addSettingsScreen: () => () => {}, addSidebarHeaderItem: () => () => {},
     addTimelineRenderer: (renderer: any) => { renderers.push(renderer); return () => {}; } });
